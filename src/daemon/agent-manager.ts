@@ -9,7 +9,7 @@ import { ThrottleManager } from './throttle-manager.js';
 import { migrateCronsForAgent } from './cron-migration.js';
 import { lastOutboundAgeMs } from '../bus/activity-marker.js';
 import { listTasks, readTaskAudit } from '../bus/task.js';
-import { decideNudge, TICK_MS, STDOUT_GROWTH_BYTES, type NudgeState } from './progress-nudge.js';
+import { decideNudge, TICK_MS, STDOUT_GROWTH_BYTES, STALE_TASK_CEILING_MS, type NudgeState } from './progress-nudge.js';
 import type { CronDefinition } from '../types/index.js';
 import { statSync } from 'fs';
 import { TelegramAPI } from '../telegram/api.js';
@@ -310,7 +310,7 @@ export class AgentManager {
     let taskTitle: string | null = null;
     let taskStartedAt: number | null = null;
     if (env?.org) {
-      const { title, startedAt } = this.oldestInProgressTask(name, env.org);
+      const { title, startedAt } = this.oldestInProgressTask(name, env.org, now);
       taskTitle = title;
       taskStartedAt = startedAt;
     }
@@ -358,11 +358,15 @@ export class AgentManager {
   }
 
   /**
-   * Oldest in_progress task assigned to the agent + the epoch ms it entered
-   * in_progress. The start time prefers the task audit log's last in_progress
-   * transition (precise); falls back to the task's updated_at.
+   * Oldest NON-STALE in_progress task assigned to the agent + the epoch ms it
+   * entered in_progress. "Non-stale" = started within STALE_TASK_CEILING_MS of
+   * `now`. Staleness is filtered at SELECTION (not just in decideNudge) so that
+   * when an agent holds a stale task AND a genuinely-active one, we anchor the
+   * nudge to the active task — not the ancient one (mis-attribution guard). If
+   * every in_progress task is stale, returns null (no nudge). Start time prefers
+   * the audit log's last in_progress transition (precise); falls back to updated_at.
    */
-  private oldestInProgressTask(name: string, org: string): { title: string | null; startedAt: number | null } {
+  private oldestInProgressTask(name: string, org: string, now: number): { title: string | null; startedAt: number | null } {
     const paths = resolvePaths(name, this.instanceId, org);
     let tasks;
     try {
@@ -371,13 +375,28 @@ export class AgentManager {
       return { title: null, startedAt: null };
     }
     if (!tasks.length) return { title: null, startedAt: null };
-    // listTasks sorts created_at DESC; oldest = last.
-    const oldest = tasks[tasks.length - 1];
 
-    let startedAt = Date.parse(oldest.updated_at);
+    // listTasks sorts created_at DESC → iterate oldest-first (end of array) and
+    // return the first task whose in_progress-start is within the ceiling.
+    for (let i = tasks.length - 1; i >= 0; i--) {
+      const startedAt = this.inProgressStartedAt(paths, tasks[i]);
+      if (startedAt === null) continue;
+      if (now - startedAt <= STALE_TASK_CEILING_MS) {
+        return { title: tasks[i].title, startedAt };
+      }
+    }
+    return { title: null, startedAt: null }; // all in_progress tasks are stale
+  }
+
+  /**
+   * Epoch ms a task entered in_progress: the audit log's LAST transition into
+   * in_progress (precise), falling back to the task's updated_at. Null if neither
+   * parses.
+   */
+  private inProgressStartedAt(paths: ReturnType<typeof resolvePaths>, task: { id: string; updated_at: string }): number | null {
+    let startedAt = Date.parse(task.updated_at);
     try {
-      const audit = readTaskAudit(paths, oldest.id);
-      // Last transition INTO in_progress is the active-work start.
+      const audit = readTaskAudit(paths, task.id);
       for (let i = audit.length - 1; i >= 0; i--) {
         if (audit[i].to === 'in_progress') {
           const t = Date.parse(audit[i].ts);
@@ -386,8 +405,7 @@ export class AgentManager {
         }
       }
     } catch { /* fall back to updated_at */ }
-
-    return { title: oldest.title, startedAt: Number.isNaN(startedAt) ? null : startedAt };
+    return Number.isNaN(startedAt) ? null : startedAt;
   }
 
   /** Epoch ms of the agent's most recent outbound Telegram, or null. */

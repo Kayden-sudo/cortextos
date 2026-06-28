@@ -5,6 +5,7 @@ import {
   buildNudgeText,
   FIRST_NUDGE_FLOOR_MS,
   ACTIVE_WINDOW_MS,
+  STALE_TASK_CEILING_MS,
   type NudgeState,
 } from '../../../src/daemon/progress-nudge.js';
 
@@ -103,6 +104,21 @@ describe('decideNudge — exclusions/gates', () => {
   });
   it('no in_progress task skips', () => {
     expect(decideNudge(happyState({ taskTitle: null, taskStartedAt: null }), NOW).reason).toBe('no-in-progress-task');
+  });
+  it('stale in_progress task skips even when actively working (mis-attribution guard)', () => {
+    // Agent IS heads-down (stdout green) but the oldest in_progress task is ancient
+    // (7 days) — nudging it would mis-attribute current work to an abandoned task.
+    const d = decideNudge(happyState({ taskStartedAt: NOW - 7 * 24 * 60 * MIN }), NOW);
+    expect(d.nudge).toBe(false);
+    expect(d.reason).toBe('oldest-task-stale');
+  });
+  it('a genuinely long task just under the ceiling still fires', () => {
+    const d = decideNudge(happyState({
+      taskStartedAt: NOW - (STALE_TASK_CEILING_MS - MIN),
+      lastTelegramAt: NOW - 24 * 60 * MIN,
+      lastNudgeAt: null,
+    }), NOW);
+    expect(d.nudge).toBe(true);
   });
   it('idle stdout (no growth) skips', () => {
     expect(decideNudge(happyState({ lastStdoutGrewAt: null }), NOW).reason).toBe('stdout-idle');

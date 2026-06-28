@@ -46,6 +46,19 @@ export const CADENCE_BANDS: ReadonlyArray<readonly [maxElapsedMs: number, interv
 export const ACTIVE_WINDOW_MS = 3 * 60_000; // 3 min
 export const STDOUT_GROWTH_BYTES = 256;
 
+/**
+ * Staleness ceiling: never nudge against an in_progress task whose active-elapsed
+ * (now - taskStartedAt) exceeds this. The caller anchors the nudge to the OLDEST
+ * in_progress task (agent-manager.oldestInProgressTask); a task that's been
+ * "in_progress" for days is almost always abandoned/superseded, not the agent's
+ * current work — so an actively-working agent (Gate 2 stdout-growth green) gets a
+ * nudge mis-attributed to that ancient task ("heads-down on X for ~10000min").
+ * The ceiling kills exactly those mis-anchored nudges. Generous (24h) so a
+ * genuinely long single task isn't suppressed — Gate 2/3 already gate live work,
+ * this only drops nudges anchored to stale tasks.
+ */
+export const STALE_TASK_CEILING_MS = 24 * 60 * 60_000; // 24h
+
 // --- State + decision ------------------------------------------------------
 
 /**
@@ -134,6 +147,12 @@ export function decideNudge(s: NudgeState, now: number): NudgeDecision {
   }
 
   const elapsedMs = now - s.taskStartedAt;
+
+  // --- Gate 1b: staleness ceiling (don't nudge against an abandoned/superseded
+  // task the oldest-in_progress anchor picked up — mis-attribution guard). ---
+  if (elapsedMs > STALE_TASK_CEILING_MS) {
+    return { nudge: false, reason: 'oldest-task-stale' };
+  }
 
   // --- First-nudge floor ---
   if (elapsedMs < FIRST_NUDGE_FLOOR_MS) {
