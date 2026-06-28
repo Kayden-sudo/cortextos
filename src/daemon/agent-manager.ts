@@ -5,6 +5,7 @@ import { AgentProcess } from './agent-process.js';
 import { WorkerProcess } from './worker-process.js';
 import { FastChecker } from './fast-checker.js';
 import { CronScheduler } from './cron-scheduler.js';
+import { ThrottleManager } from './throttle-manager.js';
 import { migrateCronsForAgent } from './cron-migration.js';
 import { lastOutboundAgeMs } from '../bus/activity-marker.js';
 import { listTasks, readTaskAudit } from '../bus/task.js';
@@ -31,6 +32,8 @@ export class AgentManager {
   private workers: Map<string, WorkerProcess> = new Map();
   /** Daemon-level cron scheduler registry: one CronScheduler per enabled agent. */
   private cronSchedulers: Map<string, CronScheduler> = new Map();
+  /** Budget-guardrail throttle consumer (mechanism 2). Governs crons only. */
+  private throttleManager: ThrottleManager | null = null;
   // Tracks agents that received a start request while still stopping.
   // stopAgent() honors these after cleanup completes so restart-all is race-free.
   private pendingRestarts: Set<string> = new Set();
@@ -172,6 +175,17 @@ export class AgentManager {
 
     // Start the progress-nudge monitor (heads-down-without-ping detection).
     this.startProgressNudgeMonitor();
+
+    // Start the budget-guardrail throttle consumer (mechanism 2). Reads
+    // state/usage/throttle.json; on CRITICAL pauses non-essential agents' crons +
+    // widens the rest + writes paired liveness-overrides. Crons/heartbeats ONLY —
+    // never the fast-checker real-message delivery path. No-op until ledger's
+    // monitor writes a throttle file (gated behind BUDGET_GUARDRAIL_WRITE_THROTTLE).
+    this.throttleManager = new ThrottleManager({
+      schedulers: this.cronSchedulers,
+      ctxRoot: this.ctxRoot,
+    });
+    this.throttleManager.start();
   }
 
   /**
@@ -1241,6 +1255,7 @@ export class AgentManager {
   async stopAll(): Promise<void> {
     this.stopCapMonitor();
     this.stopProgressNudgeMonitor();
+    this.throttleManager?.stop();
     const names = [...this.agents.keys()];
 
     for (const name of names) {

@@ -31,6 +31,7 @@ import { parseDurationMs, readCronState } from '../bus/cron-state.js';
 import { readCronsWithStatus, updateCron } from '../bus/crons.js';
 import type { CronDefinition } from '../types/index.js';
 import { appendExecutionLog } from './cron-execution-log.js';
+import type { AgentThrottleMode } from './throttle.js';
 
 // ---------------------------------------------------------------------------
 // Cron expression parser — no external deps.
@@ -261,6 +262,14 @@ export class CronScheduler {
    */
   private lastGoodSchedule: Map<string, ScheduledCron> = new Map();
 
+  /**
+   * Budget-throttle mode for this agent's crons, pushed by the central
+   * ThrottleManager. 'paused' = skip every fire (dormant); 'widen' = fire but
+   * stretch the next interval ×multiplier. Default normal. NEVER affects the
+   * fast-checker real-message delivery path — crons only.
+   */
+  private throttleMode: AgentThrottleMode = { kind: 'normal' };
+
   /** The master 30-second interval handle. */
   private tickHandle: ReturnType<typeof setInterval> | null = null;
 
@@ -292,6 +301,14 @@ export class CronScheduler {
   }
 
   /**
+   * Set this agent's budget-throttle mode (called by the central ThrottleManager
+   * each tick). Affects only cron firing — never real-message delivery.
+   */
+  setThrottleMode(mode: AgentThrottleMode): void {
+    this.throttleMode = mode;
+  }
+
+  /**
    * Stop the scheduler and clear all timers.
    */
   stop(): void {
@@ -313,6 +330,23 @@ export class CronScheduler {
   reload(): void {
     this.loadCrons(/* isReload */ true);
     this.logger(`[cron-scheduler] reloaded for agent "${this.agentName}" — ${this.scheduled.size} cron(s) active`);
+  }
+
+  /**
+   * Fire a single named cron immediately (out of band). Used by the ThrottleManager
+   * on budget-clear to give a just-resumed agent an immediate heartbeat so it shows
+   * green again. Returns false if the cron isn't scheduled. Does not touch nextFireAt.
+   */
+  async testFireCron(name: string): Promise<boolean> {
+    const sc = this.scheduled.get(name);
+    if (!sc) return false;
+    try {
+      await Promise.resolve(this.onFire(sc.definition));
+      return true;
+    } catch (err) {
+      this.logger(`[cron-scheduler] testFireCron("${name}") failed: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
   }
 
   /**
@@ -466,6 +500,18 @@ export class CronScheduler {
         continue;
       }
 
+      // Budget-throttle PAUSE: a paused agent skips every cron fire (dormant — it
+      // still answers real inbound via the untouched fast-checker path). Advance
+      // to the next slot so the schedule stays intact and resumes cleanly when the
+      // throttle clears; never execute onFire while paused.
+      if (this.throttleMode.kind === 'paused') {
+        const nextP = computeNextFireAt(sc.definition, now);
+        if (!isNaN(nextP)) sc.nextFireAt = nextP;
+        else this.scheduled.delete(name);
+        this.logger(`[cron-scheduler] cron "${name}" paused by budget throttle — skipping fire`);
+        continue;
+      }
+
       sc.firing = true;
       const cron = sc.definition;
       this.logger(`[cron-scheduler] firing cron "${name}" (was due ${new Date(sc.nextFireAt).toISOString()})`);
@@ -509,8 +555,17 @@ export class CronScheduler {
           );
         }
 
-        // Advance in-memory nextFireAt
-        const next = computeNextFireAt(cron, now);
+        // Advance in-memory nextFireAt. Under a budget WIDEN throttle, stretch the
+        // interval ×multiplier by advancing past (multiplier-1) extra slots — the
+        // cron still fired this cycle, but the next fire is multiplier intervals out.
+        let next = computeNextFireAt(cron, now);
+        if (this.throttleMode.kind === 'widen' && !isNaN(next)) {
+          for (let k = 1; k < this.throttleMode.multiplier; k++) {
+            const extra = computeNextFireAt(cron, next);
+            if (isNaN(extra)) break;
+            next = extra;
+          }
+        }
         if (!isNaN(next)) {
           sc.nextFireAt = next;
           sc.definition = { ...cron, last_fired_at: nowIso, fire_count: newFireCount };
