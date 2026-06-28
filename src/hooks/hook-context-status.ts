@@ -1,0 +1,175 @@
+/**
+ * StatusLine hook — writes Claude Code's context window usage to a state file.
+ *
+ * Configured in settings.json as:
+ *   "statusLine": { "type": "command", "command": "cortextos bus hook-context-status",
+ *                   "refreshInterval": 5, "timeout": 2 }
+ *
+ * Claude Code pipes a JSON blob to stdin after every assistant turn (debounced 300ms)
+ * and on each refreshInterval tick. We extract the context % and write it atomically
+ * so the FastChecker context monitor can read it.
+ *
+ * Must complete quickly, swallow all errors, and always exit 0 — a failed statusLine
+ * hook blocks Claude Code's status bar rendering.
+ */
+
+import { statSync, mkdirSync, appendFileSync, readFileSync } from 'fs';
+import { spawn } from 'child_process';
+import { join } from 'path';
+import { homedir } from 'os';
+import { atomicWriteSync } from '../utils/atomic.js';
+
+const CONTEXT_NOTIFY_THRESHOLD = 250_000;
+const CONTEXT_NOTIFY_DEDUP_MS = 30 * 60 * 1000;
+const TOKEN_LOG_DEBOUNCE_MS = 2000;
+
+interface StatusLineInput {
+  context_window?: {
+    used_percentage?: number | null;
+    context_window_size?: number;
+    exceeds_200k_tokens?: boolean;
+    current_usage?: {
+      input_tokens?: number;
+      output_tokens?: number;
+      cache_creation_input_tokens?: number;
+      cache_read_input_tokens?: number;
+    };
+  };
+  session_id?: string;
+}
+
+async function main(): Promise<void> {
+  const agentName = process.env.CTX_AGENT_NAME;
+  if (!agentName) return;
+
+  const ctxRoot = process.env.CTX_ROOT || join(homedir(), '.cortextos', 'default');
+  const stateDir = join(ctxRoot, 'state', agentName);
+  const outPath = join(stateDir, 'context_status.json');
+
+  // Debounce: skip write if file is younger than 500ms to avoid thrashing during tool loops
+  try {
+    const mtime = statSync(outPath).mtimeMs;
+    if (Date.now() - mtime < 500) return;
+  } catch { /* file doesn't exist yet — continue */ }
+
+  // Read stdin (Claude Code pipes the statusLine JSON)
+  const chunks: Buffer[] = [];
+  await new Promise<void>((resolve) => {
+    process.stdin.on('data', (chunk: Buffer) => chunks.push(chunk));
+    process.stdin.on('end', resolve);
+    process.stdin.on('error', resolve);
+    // Timeout safety: don't block forever
+    setTimeout(resolve, 1500);
+  });
+
+  let data: StatusLineInput = {};
+  try {
+    data = JSON.parse(Buffer.concat(chunks).toString('utf-8'));
+  } catch { return; }
+
+  const cw = data.context_window;
+  if (!cw) return;
+
+  const payload = JSON.stringify({
+    used_percentage: typeof cw.used_percentage === 'number' ? cw.used_percentage : null,
+    context_window_size: cw.context_window_size ?? null,
+    exceeds_200k_tokens: Boolean(cw.exceeds_200k_tokens),
+    current_usage: cw.current_usage ?? null,
+    session_id: data.session_id ?? null,
+    written_at: new Date().toISOString(),
+  });
+
+  mkdirSync(stateDir, { recursive: true });
+  atomicWriteSync(outPath, payload);
+
+  // Per-agent token log: one line per turn (debounced to avoid double-counting on
+  // statusLine refresh ticks within the same turn). Aggregator-friendly JSONL.
+  const usage = cw.current_usage;
+  if (usage) {
+    const today = new Date().toISOString().slice(0, 10);
+    const logPath = join(stateDir, `token_log_${today}.jsonl`);
+    let shouldLog = true;
+    try {
+      const lastWriteMs = statSync(logPath).mtimeMs;
+      if (Date.now() - lastWriteMs < TOKEN_LOG_DEBOUNCE_MS) shouldLog = false;
+    } catch { /* first entry today */ }
+    if (shouldLog) {
+      const line = JSON.stringify({
+        ts: new Date().toISOString(),
+        session: data.session_id ?? null,
+        input: usage.input_tokens ?? 0,
+        output: usage.output_tokens ?? 0,
+        cache_creation: usage.cache_creation_input_tokens ?? 0,
+        cache_read: usage.cache_read_input_tokens ?? 0,
+        used_pct: typeof cw.used_percentage === 'number' ? cw.used_percentage : null,
+      }) + '\n';
+      try { appendFileSync(logPath, line, 'utf-8'); } catch { /* swallow */ }
+    }
+  }
+
+  // Fleet circuit breaker: if Anthropic 7d_pct > 80, halt this agent on next turn
+  // by writing a marker that the agent's bootstrap can read. Read-only check —
+  // don't spam the API from the hook (would be expensive). Instead we trust the
+  // usage-bridge cron to keep latest.json fresh and read it here (microsecond cost).
+  try {
+    // Operator override: a .breaker_override file (user-authorized "let it run")
+    // suppresses the trip even above threshold, so agents don't re-halt every turn
+    // while usage is knowingly running hot. Remove the file to re-arm the breaker.
+    const breakerOverride = join(ctxRoot, 'state', 'usage', '.breaker_override');
+    let overridden = false;
+    try { statSync(breakerOverride); overridden = true; } catch { /* not overridden */ }
+    const usageLatest = join(ctxRoot, 'state', 'usage', 'latest.json');
+    const u = JSON.parse(readFileSync(usageLatest, 'utf-8'));
+    const weekPct = u?.week_all_models?.used_pct ?? 0;
+    if (weekPct > 80 && !overridden) {
+      const breakMarker = join(stateDir, '.circuit_breaker_tripped');
+      atomicWriteSync(breakMarker, JSON.stringify({
+        tripped_at: new Date().toISOString(),
+        reason: 'fleet_7d_over_80pct',
+        week_pct: weekPct,
+      }));
+      // Also fire one Telegram if this is the FIRST trip event in 6h.
+      const breakNotify = join(stateDir, '.circuit_breaker_notified_at');
+      let shouldNotifyBreak = true;
+      try {
+        const lastBreakMs = statSync(breakNotify).mtimeMs;
+        if (Date.now() - lastBreakMs < 6 * 60 * 60 * 1000) shouldNotifyBreak = false;
+      } catch { /* never notified */ }
+      const chatIdForBreak = process.env.CTX_TELEGRAM_CHAT_ID;
+      if (shouldNotifyBreak && chatIdForBreak) {
+        atomicWriteSync(breakNotify, String(Date.now()));
+        const msg = `CIRCUIT BREAKER: fleet 7d usage at ${weekPct}% (>80). ${agentName} halted until you clear ${breakMarker}.`;
+        const child = spawn('cortextos', ['bus', 'send-telegram', chatIdForBreak, msg], {
+          detached: true,
+          stdio: 'ignore',
+        });
+        child.unref();
+      }
+    }
+  } catch { /* no usage data yet — skip */ }
+
+  // Threshold alert: input_tokens IS the full context size at this turn's call.
+  // Skip if no chat_id (no Telegram path available). Dedup via marker file mtime.
+  const inputTokens = cw.current_usage?.input_tokens ?? 0;
+  const chatId = process.env.CTX_TELEGRAM_CHAT_ID;
+  if (inputTokens > CONTEXT_NOTIFY_THRESHOLD && chatId) {
+    const marker = join(stateDir, '.context_notified_at');
+    let shouldNotify = true;
+    try {
+      const last = statSync(marker).mtimeMs;
+      if (Date.now() - last < CONTEXT_NOTIFY_DEDUP_MS) shouldNotify = false;
+    } catch { /* never notified */ }
+    if (shouldNotify) {
+      atomicWriteSync(marker, String(Date.now()));
+      const formattedTokens = inputTokens.toLocaleString('en-US');
+      const msg = `Context alert: ${agentName} at ${formattedTokens} tokens (>250k). Refresh fresh, save handoff + refresh, or continue?`;
+      const child = spawn('cortextos', ['bus', 'send-telegram', chatId, msg], {
+        detached: true,
+        stdio: 'ignore',
+      });
+      child.unref();
+    }
+  }
+}
+
+main().catch(() => process.exit(0));
