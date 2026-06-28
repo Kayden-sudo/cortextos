@@ -60,7 +60,8 @@ log "full backup staged: $DEST ($(du -sh "$DEST" | cut -f1))"
 if [ "$MODE" = "--verify" ] || [ "$MODE" = "--offbox" ]; then
   log "== VERIFY: test-restore the DB dumps into scratch DBs =="
   # restore into a throwaway DB inside the sim postgres, count rows, drop it
-  zcat "$DEST/nika-postgres.sql.gz" | head -c 1 >/dev/null && log "nika-postgres dump readable" || { log "FAIL: nika-postgres dump unreadable"; exit 1; }
+  # gzip -t (no pipe): `zcat | head -c1` SIGPIPEs zcat under `set -o pipefail` -> false "unreadable".
+  if gzip -t "$DEST/nika-postgres.sql.gz" 2>/dev/null; then log "nika-postgres dump readable (gzip -t ok)"; else log "FAIL: nika-postgres dump corrupt"; exit 1; fi
   RESTORE_DB="bkverify_$TS"
   docker exec nika-postgres-sim psql -U nika -c "DROP DATABASE IF EXISTS \"$RESTORE_DB\"" >/dev/null 2>&1 || true
   docker exec nika-postgres-sim psql -U nika -c "CREATE DATABASE \"$RESTORE_DB\"" >/dev/null 2>&1 || true
@@ -74,14 +75,39 @@ if [ "$MODE" = "--offbox" ]; then
   log "== OFF-BOX lean insurance copy -> $VAULT (Syncthing -> laptop). NO secrets. =="
   mkdir -p "$VAULT/$TS"
   cp "$DEST/nika-postgres.sql.gz" "$DEST/nika-postgres-sim.sql.gz" "$VAULT/$TS/"
-  # fleet state WITHOUT any credential files (re-provisionable) + WITHOUT bulk
+  # fleet state WITHOUT any credential files (re-provisionable) + WITHOUT bulk.
+  # Hardened 2026-06-28 (npe): a pre-fire empirical scan found the old excludes
+  # leaked oauth/accounts.json (access/refresh tokens), .env.local, and .credentials
+  # files — *.env/*token* did NOT catch them. Added: oauth dir, accounts.json,
+  # *.env.* (.env.local), *credentials*, *.pem, *.key, .cortextos-env.
   tar -czf "$VAULT/$TS/fleet-nosecrets.tar.gz" \
-    --exclude='*/logs' --exclude='*/node_modules' --exclude='*/processed' --exclude='*.env' \
-    --exclude='secrets.env' --exclude='*token*' --exclude='*.next' \
+    --exclude='*/logs' --exclude='*/node_modules' --exclude='*/processed' --exclude='*.next' \
+    --exclude='*.env' --exclude='*.env.*' --exclude='secrets.env' --exclude='.cortextos-env' \
+    --exclude='*token*' --exclude='*/oauth' --exclude='accounts.json' \
+    --exclude='*credentials*' --exclude='*.pem' --exclude='*.key' \
     -C / root/.cortextos/default 2>/dev/null || true
-  cp "$DEST/projects.tar.gz" "$DEST/containers.txt" "$DEST/systemd-units.txt" "$DEST/MANIFEST.txt" "$VAULT/$TS/" 2>/dev/null || true
+  # projects: REBUILD without credentials for off-box (the on-box projects.tar.gz keeps
+  # .env.local etc. for full DR; the lean off-box copy must not carry them).
+  tar -czf "$VAULT/$TS/projects-nosecrets.tar.gz" \
+    --exclude='node_modules' --exclude='.next' --exclude='.git' --exclude='dist' \
+    --exclude='*.env' --exclude='*.env.*' --exclude='*credentials*' --exclude='*.pem' --exclude='*.key' \
+    -C / root/projects 2>/dev/null || true
+  # systemd-units.txt: redact Environment= values (inline-unit env is a leak vector that
+  # file-glob excludes can't reach) before it goes off-box.
+  sed -E 's/(Environment=).*/\1<redacted-for-offbox>/' "$DEST/systemd-units.txt" > "$VAULT/$TS/systemd-units.txt" 2>/dev/null || true
+  cp "$DEST/containers.txt" "$DEST/MANIFEST.txt" "$VAULT/$TS/" 2>/dev/null || true
   ( cd "$VAULT/$TS" && sha256sum ./* > MANIFEST.sha256 ) 2>/dev/null || true
   echo "NOTE: secrets (Twilio/API keys/bot tokens/OAuth) are EXCLUDED from this off-box copy by design — re-provisionable. Full secret-bearing backup is on-box at $DEST." > "$VAULT/$TS/README.txt"
   log "off-box lean copy: $VAULT/$TS ($(du -sh "$VAULT/$TS" | cut -f1)) -> Syncthing will replicate to the laptop"
+  # Off-box retention: each lean copy is ~780M; keep the most recent, prune older.
+  KEEP_OFFBOX="${BACKUP_KEEP_OFFBOX:-14}"
+  ls -1dt "$VAULT"/*/ 2>/dev/null | tail -n +$((KEEP_OFFBOX + 1)) | xargs -r rm -rf || true
+  log "off-box retention: kept newest $KEEP_OFFBOX"
 fi
+
+# On-box retention: each full backup is ~1.8G; keep the most recent, prune older
+# (the off-box copy + Syncthing is the durable layer; on-box is the staging buffer).
+KEEP_ONBOX="${BACKUP_KEEP_ONBOX:-7}"
+ls -1dt /root/cortex-backups/*/ 2>/dev/null | tail -n +$((KEEP_ONBOX + 1)) | xargs -r rm -rf || true
+log "on-box retention: kept newest $KEEP_ONBOX full backups"
 log "DONE."
