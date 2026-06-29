@@ -36,6 +36,7 @@ const INTERVAL_MS = Number(process.env.OAUTH_PROBE_INTERVAL_MS || 3 * 60 * 1000)
 const FAIL_THRESHOLD = Number(process.env.OAUTH_FAIL_THRESHOLD || 2); // consecutive bad probes before rotating
 const COOLDOWN_MS = Number(process.env.OAUTH_COOLDOWN_MS || 10 * 60 * 1000); // min time between rotations
 const TELEGRAM_CHAT_ID = process.env.OAUTH_TELEGRAM_CHAT_ID || '';
+const ENABLED_AGENTS_PATH = process.env.OAUTH_ENABLED_AGENTS_PATH || '/root/.cortextos/default/config/enabled-agents.json';
 
 let consecutiveBad = 0;
 let lastRotateAt = 0;
@@ -126,16 +127,38 @@ function notify(msg) {
   }
 }
 
-function restartFleet() {
+async function restartFleet() {
+  let agents = [];
   try {
-    execFileSync('pm2', ['restart', 'cortextos-daemon'], { stdio: 'inherit', timeout: 60000 });
-    log('daemon restarted — agents will respawn with new credential');
+    const store = JSON.parse(fs.readFileSync(ENABLED_AGENTS_PATH, 'utf8'));
+    agents = Object.entries(store)
+      .filter(([, cfg]) => cfg.enabled)
+      .map(([name]) => name);
   } catch (e) {
-    log('pm2 restart failed:', e.message);
+    log('cannot read enabled-agents.json — falling back to daemon restart:', e.message);
+    try {
+      execFileSync('pm2', ['restart', 'cortextos-daemon'], { stdio: 'inherit', timeout: 60000 });
+      log('daemon restarted (fallback)');
+    } catch (e2) {
+      log('pm2 restart failed:', e2.message);
+    }
+    return;
   }
+  log(`rolling per-agent restart for ${agents.length} enabled agents (daemon stays alive)`);
+  for (const agent of agents) {
+    try {
+      execFileSync('cortextos', ['restart', agent], { stdio: 'inherit', timeout: 30000 });
+      log(`restarted ${agent}`);
+    } catch (e) {
+      log(`restart ${agent} failed:`, e.message);
+    }
+    // 1s stagger — gives the daemon IPC breathing room between spawns
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  log('rolling restart complete — daemon was not touched');
 }
 
-function rotate(store, toName, reason) {
+async function rotate(store, toName, reason) {
   const from = store.active;
   writeCreds(store.accounts[toName]);
   store.active = toName;
@@ -145,7 +168,7 @@ function rotate(store, toName, reason) {
   saveAccounts(store);
   lastRotateAt = Date.now();
   log(`ROTATED ${from} -> ${toName}: ${reason}`);
-  restartFleet();
+  await restartFleet();
   notify(`OAuth failover: ${from} -> ${toName} (${reason})`);
 }
 
@@ -182,7 +205,7 @@ async function tick() {
         }
         const pStatus = await probe(store.accounts[PRIMARY].access_token);
         if (pStatus === 'ok') {
-          rotate(store, PRIMARY, 'primary recovered — failing back');
+          await rotate(store, PRIMARY, 'primary recovered — failing back');
         } else {
           log(`on ${active} (healthy); primary status=${pStatus}, staying on fallback`);
         }
@@ -222,7 +245,7 @@ async function tick() {
       }
       return;
     }
-    rotate(store, alt, `active ${active} ${status}`);
+    await rotate(store, alt, `active ${active} ${status}`);
     consecutiveBad = 0;
     writeCapMode('ok'); // rotated to a usable alt — not both-capped
   } finally {
