@@ -187,8 +187,11 @@ export class AgentProcess {
       // "Send a Telegram message saying you are back online" instruction the
       // way claude-code does, so fire the back-online ping directly from the
       // daemon for that runtime. Skipped on handoff restart — the agent
-      // sends its own contextual "back — ..." reply in that case.
-      this.maybeSendCodexBootNotification();
+      // sends its own contextual "back — ..." reply in that case — and on
+      // --continue refresh, which is a silent config reload, not a cold boot
+      // (parity with the claude-code/hermes prompt, which no longer pings on
+      // --continue either).
+      this.maybeSendCodexBootNotification(mode);
 
       // Start session timer
       this.startSessionTimer();
@@ -858,7 +861,7 @@ export class AgentProcess {
     const deliverablesBlock = this.buildDeliverablesBlock();
     // Session refresh (--continue) is never a handoff restart.
     this.lastSpawnWasHandoff = false;
-    return `SESSION CONTINUATION: Your CLI process was restarted with --continue to reload configs. Current UTC time: ${nowUtc}. Your full conversation history is preserved. Re-read AGENTS.md and ALL bootstrap files listed there. External crons are auto-loaded by the daemon — do NOT call CronCreate or CronList for cron restoration.${reminderBlock}${deliverablesBlock} Check inbox. Resume normal operations. After checking inbox, send a Telegram message to the user saying you are back online.`;
+    return `SESSION CONTINUATION: Your CLI process was restarted with --continue to reload configs. Current UTC time: ${nowUtc}. Your full conversation history is preserved. Re-read AGENTS.md and ALL bootstrap files listed there. External crons are auto-loaded by the daemon — do NOT call CronCreate or CronList for cron restoration.${reminderBlock}${deliverablesBlock} Check inbox and process anything pending. Resume normal operations. Do NOT send a "back online" Telegram — a --continue reload is a silent config refresh, not a cold boot (AGENTS.md: --continue needs no user notification). Only message the user if you have a pending reply or a material status change.`;
   }
 
   /**
@@ -932,10 +935,13 @@ export class AgentProcess {
    *    already emit this via the prompt),
    *  - the most recent prompt was built for a handoff restart (the agent
    *    sends its own contextual "back — ..." reply in that case),
+   *  - the start was a --continue refresh (silent config reload, not a cold
+   *    boot — mirrors the claude-code/hermes prompt which no longer pings),
    *  - no Telegram handle has been wired (no chat_id configured).
    */
-  private maybeSendCodexBootNotification(): void {
+  private maybeSendCodexBootNotification(mode: 'fresh' | 'continue'): void {
     if (this.config.runtime !== 'codex-app-server') return;
+    if (mode === 'continue') return;
     if (this.lastSpawnWasHandoff) return;
     if (!this.telegramApi || !this.telegramChatId) return;
     this.telegramApi
