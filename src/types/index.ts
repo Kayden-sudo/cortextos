@@ -184,6 +184,14 @@ export interface AgentConfig {
     never_ask: string[];
   };
   ecosystem?: EcosystemConfig;
+  /**
+   * Fast-checker poll interval in ms. Default: 1000. Operator lever to trade
+   * idle metered burn for message-receipt latency — raise (e.g. 5000) to poll
+   * less often on low-traffic agents. Sanitized to [250, 60000]; garbage falls
+   * back to 1000. Do NOT claim burn savings from raising this without a live
+   * before/after pilot measurement.
+   */
+  fast_check_poll_ms?: number;
   /** Context window % at which to warn agent + user. Default: 70. Absent = observe-only. */
   ctx_warning_threshold?: number;
   /** Context window % at which to inject handoff prompt and hard-restart. Default: 80. */

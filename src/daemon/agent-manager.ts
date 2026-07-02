@@ -738,6 +738,9 @@ export class AgentManager {
       log,
       telegramApi,
       chatId,
+      // Operator lever (config.json): raise to cut idle metered burn. Sanitized
+      // in FastChecker; default 1000ms preserved when unset.
+      pollInterval: config.fast_check_poll_ms,
       // FastChecker only needs the first ID for its single-recipient typing
       // indicator / quick-checks. Multi-user is enforced by the gates above.
       allowedUserId: allowedUserId ? parseInt(allowedUserId.split(',')[0].trim(), 10) : undefined,

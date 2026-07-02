@@ -13,6 +13,7 @@ function createMockAgent(name = 'test-agent') {
     name,
     isBootstrapped: vi.fn().mockReturnValue(true),
     injectMessage: vi.fn().mockReturnValue(true),
+    isAlive: vi.fn().mockReturnValue(true),
     write: vi.fn(),
   } as any;
 }
@@ -73,6 +74,31 @@ describe('FastChecker', () => {
 
   afterEach(() => {
     rmSync(testDir, { recursive: true, force: true });
+  });
+
+  describe('pollInterval lever (config.fast_check_poll_ms) sanitization', () => {
+    const poll = (v: number | undefined) =>
+      (new FastChecker(createMockAgent(), paths, '/tmp/framework', { pollInterval: v }) as any).pollInterval;
+
+    it('defaults to 1000ms when unset', () => {
+      expect(poll(undefined)).toBe(1000);
+    });
+    it('honors a valid in-range value (5s lever)', () => {
+      expect(poll(5000)).toBe(5000);
+    });
+    it('clamps garbage to the 1000ms default (0, negative, NaN, out-of-range)', () => {
+      // config.json is operator-edited: a fat-fingered value must not busy-spin
+      // or stall the loop. 0/negative/NaN/too-large all fall back to 1000.
+      expect(poll(0)).toBe(1000);
+      expect(poll(-500)).toBe(1000);
+      expect(poll(NaN)).toBe(1000);
+      expect(poll(99_999_999)).toBe(1000);
+      expect(poll(100)).toBe(1000); // below the 250ms floor
+    });
+    it('accepts the boundary values 250 and 60000', () => {
+      expect(poll(250)).toBe(250);
+      expect(poll(60000)).toBe(60000);
+    });
   });
 
   describe('handleActivityCallback (Telegram approval inline buttons)', () => {
@@ -797,9 +823,25 @@ describe('FastChecker', () => {
       await vi.advanceTimersByTimeAsync(50 * 60 * 1000);
       expect(execFile).toHaveBeenCalledWith(
         'cortextos',
-        expect.arrayContaining(['bus', 'update-heartbeat', expect.stringContaining('[watchdog] my-agent alive — idle session')]),
+        expect.arrayContaining(['bus', 'update-heartbeat', expect.stringContaining('daemon supervising my-agent')]),
         expect.any(Function),
       );
+      checker.stop();
+      checker.wake();
+    });
+
+    it('probe-gated: does NOT write heartbeat when the PTY is dead', async () => {
+      const { execFile } = await import('child_process');
+      const execMock = execFile as ReturnType<typeof vi.fn>;
+      const agent = createMockAgent('my-agent');
+      agent.isAlive.mockReturnValue(false); // dead PTY
+      const checker = new FastChecker(agent, paths, '/tmp/framework');
+      checker.start();
+      await vi.advanceTimersByTimeAsync(50 * 60 * 1000);
+      // No update-heartbeat call should have fired for a dead PTY.
+      const hbCalls = execMock.mock.calls.filter(c =>
+        Array.isArray(c[1]) && c[1].includes('update-heartbeat'));
+      expect(hbCalls.length).toBe(0);
       checker.stop();
       checker.wake();
     });
@@ -828,7 +870,7 @@ describe('FastChecker', () => {
       await vi.advanceTimersByTimeAsync(20 * 1000);
       expect(execFile).not.toHaveBeenCalledWith(
         'cortextos',
-        expect.arrayContaining([expect.stringContaining('[watchdog]')]),
+        expect.arrayContaining([expect.stringContaining('daemon supervising')]),
         expect.any(Function),
       );
       checker.stop();

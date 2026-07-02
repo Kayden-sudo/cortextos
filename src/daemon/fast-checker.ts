@@ -152,7 +152,15 @@ export class FastChecker {
     this.agent = agent;
     this.paths = paths;
     this.frameworkRoot = frameworkRoot;
-    this.pollInterval = options.pollInterval || 1000;
+    // Poll-interval lever (config.fast_check_poll_ms). Sanitize at this trust
+    // boundary: config.json is operator-edited, so a fat-fingered 0/negative/NaN
+    // must not wedge the loop into a busy-spin or a stall. Clamp to [250, 60000];
+    // anything non-finite or out of range falls back to the 1000ms default.
+    const wantPoll = options.pollInterval;
+    this.pollInterval =
+      typeof wantPoll === 'number' && Number.isFinite(wantPoll) && wantPoll >= 250 && wantPoll <= 60000
+        ? wantPoll
+        : 1000;
     this.log = options.log || ((msg) => console.log(`[fast-checker/${agent.name}] ${msg}`));
     this.telegramApi = options.telegramApi;
     this.chatId = options.chatId;
@@ -191,12 +199,23 @@ export class FastChecker {
     await this.waitForBootstrap();
     this.log('Bootstrap complete. Beginning poll loop.');
 
-    // Idle-session heartbeat watchdog: fires every 50 min regardless of REPL state
+    // Idle-session heartbeat watchdog: refresh the supervision heartbeat for a
+    // genuinely-idle-but-alive agent so it doesn't read as offline between real
+    // actions.
+    //   Change 2 (relabel): the status is "daemon supervising <agent>", not
+    //     "alive — idle session". The old label over-claimed REPL health; this
+    //     honestly says only that the daemon sees the agent's PTY up.
+    //   Change 3 (probe-gate): only write when a PTY liveness probe passes. A
+    //     dead PTY must not get a false "alive" write (that masks a down agent;
+    //     the timer can still fire in the race before handleExit clears it). This
+    //     is a PTY-liveness signal only — a wedged-but-alive REPL is the job of
+    //     checkGarbleWedge / doctor-v2, not this watchdog.
     const HEARTBEAT_INTERVAL_MS = 50 * 60 * 1000;
     const agentName = this.agent.name;
     this.heartbeatTimer = setInterval(() => {
+      if (!this.agent.isAlive()) return; // probe-gated: no heartbeat for a dead PTY
       const ts = new Date().toISOString();
-      execFile('cortextos', ['bus', 'update-heartbeat', `[watchdog] ${agentName} alive — idle session ${ts}`], (err) => {
+      execFile('cortextos', ['bus', 'update-heartbeat', `daemon supervising ${agentName} ${ts}`], (err) => {
         if (err) this.log(`Heartbeat watchdog error: ${err.message}`);
       });
     }, HEARTBEAT_INTERVAL_MS);
