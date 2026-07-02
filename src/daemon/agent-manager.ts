@@ -1574,8 +1574,12 @@ export class AgentManager {
       if (!existsSync(agentsBase)) continue;
 
       try {
+        // Skip dot-dirs: `.archived-*` (from `cortextos archive`) and any
+        // hidden dir. Without this, discovery re-adopts archived agents on every
+        // daemon restart and spawns a fresh leaking PTY named after the archived
+        // dir — a confirmed source of orphaned 247MB+ claude sessions.
         const dirs = readdirSync(agentsBase, { withFileTypes: true })
-          .filter(d => d.isDirectory())
+          .filter(d => d.isDirectory() && !d.name.startsWith('.'))
           .map(d => d.name);
 
         for (const name of dirs) {

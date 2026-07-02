@@ -216,6 +216,22 @@ describe('AgentManager.discoverAndStart - BUG-043 fix (multi-org support)', () =
     expect(namesStarted).toEqual(['bob', 'carol']);
   });
 
+  it('skips .archived-* and other dot-dirs so archived agents are not re-adopted', async () => {
+    // PTY-leak fix: `cortextos archive` renames an agent dir to `.archived-<name>-<date>`.
+    // discoverAgents must NOT re-adopt it, or every daemon restart spawns a fresh
+    // leaking claude PTY named after the archived dir (confirmed 247MB orphan).
+    mkdirSync(join(frameworkRoot, 'orgs', 'acme', 'agents', '.archived-dropship-2026-06-16'), { recursive: true });
+    mkdirSync(join(frameworkRoot, 'orgs', 'widgetco', 'agents', '.hidden'), { recursive: true });
+    const am = new AgentManager('test-instance', ctxRoot, frameworkRoot, 'acme');
+    const startSpy = vi.spyOn(am, 'startAgent').mockResolvedValue();
+
+    await am.discoverAndStart();
+
+    const namesStarted = startSpy.mock.calls.map(call => call[0]).sort();
+    expect(namesStarted).toEqual(['alice', 'bob', 'carol', 'dave']);
+    expect(namesStarted).not.toContain('.archived-dropship-2026-06-16');
+  });
+
   it('returns empty list when orgs/ does not exist (backward compat)', async () => {
     const emptyDir = mkdtempSync(join(tmpdir(), 'cortextos-am-empty-'));
     try {
