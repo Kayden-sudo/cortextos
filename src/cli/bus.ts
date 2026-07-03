@@ -1399,6 +1399,9 @@ busCommand
         const agentsDir = join(orgsDir, org, 'agents');
         if (!existsSync(agentsDir)) continue;
         for (const name of readdirSync(agentsDir)) {
+          // Skip dot-dirs (.archived-*, hidden) — same guard as discoverAgents.
+          // Without it, archived agents linger in `bus list-agents` output.
+          if (name.startsWith('.')) continue;
           if (!agentMap[name]) agentMap[name] = { org, enabled: true };
         }
       }
