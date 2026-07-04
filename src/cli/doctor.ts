@@ -156,15 +156,26 @@ export const doctorCommand = new Command('doctor')
       fix: !existsSync(ctxRoot) ? 'Run: cortextos init <org-name>' : undefined,
     });
 
-    // Check Claude Code auth
+    // Check Claude Code auth — FUNCTION assertion (H1 fn-assert P0).
+    // Previous check (`claude --version`) was PRESENCE only — passes even with a dead/empty
+    // token (confirmed false-green in the 06-20 auth-401 fleet outage). Now: read the live
+    // credentials file and verify the token has a plausible format.
+    const credsFile = join(homedir(), '.claude', '.credentials.json');
     try {
-      execSync('claude --version', { encoding: 'utf8', stdio: 'pipe' });
-      checks.push({ name: 'Claude Code auth', status: 'pass', message: 'Authenticated' });
-    } catch {
+      if (!existsSync(credsFile)) throw new Error('credentials file not found');
+      let creds: { claudeAiOauth?: { accessToken?: string } };
+      try { creds = JSON.parse(readFileSync(credsFile, 'utf-8')); }
+      catch { throw new Error('credentials file is malformed JSON'); }
+      const tok = creds?.claudeAiOauth?.accessToken ?? '';
+      if (!tok || tok.length < 40 || !tok.startsWith('sk-ant')) {
+        throw new Error(`token empty or malformed (len=${tok.length})`);
+      }
+      checks.push({ name: 'Claude Code auth', status: 'pass', message: `Token present (…${tok.slice(-8)})` });
+    } catch (err) {
       checks.push({
         name: 'Claude Code auth',
         status: 'warn',
-        message: 'Not authenticated',
+        message: `Not authenticated: ${(err as Error).message}`,
         fix: 'Run: claude login',
       });
     }

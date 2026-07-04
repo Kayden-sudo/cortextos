@@ -3,8 +3,9 @@
  * Node.js equivalent of bash collect-metrics.sh, scrape-usage.sh, check-upstream.sh
  */
 
-import { existsSync, readFileSync, writeFileSync, appendFileSync, readdirSync, mkdirSync } from 'fs';
+import { existsSync, readFileSync, writeFileSync, appendFileSync, readdirSync, mkdirSync, statSync } from 'fs';
 import { join, basename, dirname } from 'path';
+import { homedir } from 'os';
 import { execSync } from 'child_process';
 import { ensureDir } from '../utils/atomic.js';
 
@@ -16,6 +17,7 @@ export interface AgentMetrics {
   tasks_in_progress: number;
   errors_today: number;
   heartbeat_stale: boolean;
+  liveness_status: 'healthy' | 'stale_but_alive' | 'down'; // throttle-aware: H1 fn-assert P0
 }
 
 export interface SystemMetrics {
@@ -179,6 +181,7 @@ export function collectMetrics(ctxRoot: string, org?: string): MetricsReport {
 
     // Check heartbeat staleness (stale if >5 hours old)
     let heartbeatStale = true;
+    let livenessStatus: AgentMetrics['liveness_status'] = 'down';
     const hbFile = join(ctxRoot, 'state', agent, 'heartbeat.json');
     if (existsSync(hbFile)) {
       try {
@@ -188,10 +191,38 @@ export function collectMetrics(ctxRoot: string, org?: string): MetricsReport {
           const age = Date.now() - hbTime;
           if (age < 5 * 60 * 60 * 1000) {
             heartbeatStale = false;
+            livenessStatus = 'healthy';
             agentsHealthy++;
           }
         }
       } catch { /* stale by default */ }
+    }
+
+    // H1 fn-assert P0: throttle-aware liveness cross-check (throttle-aware-health-spec.md).
+    // Stale heartbeat ≠ down — during throttle/cap events agents stay alive but can't
+    // update heartbeat. Cross-check recent log activity before declaring 'down'.
+    // Sources: outbound-messages.jsonl (stronger: real turns) > stdout.log (weaker: redraw noise).
+    // Only upgrades 'down' → 'stale_but_alive', never downgrades a healthy agent.
+    if (livenessStatus === 'down') {
+      const THIRTY_MIN_MS = 30 * 60 * 1000;
+      const livenessProbes = [
+        join(ctxRoot, 'state', agent, 'outbound-messages.jsonl'),
+        join(ctxRoot, 'logs', agent, 'stdout.log'),
+      ];
+      for (const probePath of livenessProbes) {
+        if (existsSync(probePath)) {
+          try {
+            const st = statSync(probePath);
+            if (Date.now() - st.mtimeMs < THIRTY_MIN_MS) {
+              livenessStatus = 'stale_but_alive';
+              agentsHealthy++; // alive agents count toward healthy fleet total
+              break;
+            }
+          } catch { /* ignore — stat failure = not alive via this probe */ }
+        }
+      }
+      // suppress unused import warning from homedir (used by callers via ctxRoot derivation)
+      void homedir;
     }
 
     agents[agent] = {
@@ -200,6 +231,7 @@ export function collectMetrics(ctxRoot: string, org?: string): MetricsReport {
       tasks_in_progress: inProgress,
       errors_today: errorsToday,
       heartbeat_stale: heartbeatStale,
+      liveness_status: livenessStatus,
     };
   }
 
