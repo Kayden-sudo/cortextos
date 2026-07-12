@@ -19,6 +19,7 @@ import { join } from 'path';
 import { homedir } from 'os';
 import { atomicWriteSync } from '../utils/atomic.js';
 import { usageSignature, shouldLogToken } from './token-log-dedup.js';
+import { usageAgeMs, shouldAlertStaleUsage } from './usage-staleness.js';
 
 const CONTEXT_NOTIFY_THRESHOLD = 250_000;
 const CONTEXT_NOTIFY_DEDUP_MS = 30 * 60 * 1000;
@@ -132,6 +133,35 @@ async function main(): Promise<void> {
       try { appendFileSync(logPath, line, 'utf-8'); } catch { /* swallow */ }
     }
   }
+
+  // Usage-data staleness guard: the circuit breaker below reads latest.json and
+  // fails OPEN when it is stale/missing (used_pct → 0, never trips). A frozen usage
+  // pipeline went unnoticed ~13 days (2026-06-29). Fire ONE fleet-deduped alert so a
+  // silent freeze is loud. Notify-only — does NOT halt (halting because we cannot SEE
+  // usage would be worse than the blind spot). Guarded so it can never break the hook.
+  try {
+    const usageLatestPath = join(ctxRoot, 'state', 'usage', 'latest.json');
+    let parsedUsage: { fetched_at?: unknown } | null = null;
+    let usageMtimeMs: number | null = null;
+    try { parsedUsage = JSON.parse(readFileSync(usageLatestPath, 'utf-8')); } catch { /* missing/unparseable */ }
+    try { usageMtimeMs = statSync(usageLatestPath).mtimeMs; } catch { /* missing */ }
+    const USAGE_STALE_MS = 6 * 60 * 60 * 1000; // 3× the 2h usage-bridge refresh interval
+    const nowMs = Date.now();
+    const ageMs = usageAgeMs(parsedUsage, usageMtimeMs, nowMs);
+    const staleNotify = join(ctxRoot, 'state', 'usage', '.stale_notified_at'); // fleet-shared dedup
+    let lastStaleNotifiedMs: number | null = null;
+    try { lastStaleNotifiedMs = statSync(staleNotify).mtimeMs; } catch { /* never notified */ }
+    if (shouldAlertStaleUsage(ageMs, USAGE_STALE_MS, lastStaleNotifiedMs, nowMs)) {
+      atomicWriteSync(staleNotify, String(nowMs));
+      const ageLabel = Number.isFinite(ageMs) ? `${Math.round(ageMs / 3.6e6)}h old` : 'missing';
+      const staleMsg = `USAGE MONITOR STALE: state/usage/latest.json is ${ageLabel} — the 7d cost circuit-breaker is BLIND (reads 0, cannot trip). Repair the usage pipeline (usage-bridge/usage-monitor).`;
+      const child = spawn('cortextos', ['bus', 'send-message', 'analyst', 'high', staleMsg], {
+        detached: true,
+        stdio: 'ignore',
+      });
+      child.unref();
+    }
+  } catch { /* staleness guard must never break the hook */ }
 
   // Fleet circuit breaker: if Anthropic 7d_pct > 80, halt this agent on next turn
   // by writing a marker that the agent's bootstrap can read. Read-only check —
