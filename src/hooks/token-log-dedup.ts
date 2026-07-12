@@ -10,6 +10,17 @@
  * model is actually invoked again, so we skip the append whenever the new
  * signature equals the last logged line's. (The previous 2s time-debounce did not
  * help: the 5s refresh sails right past a 2s window.)
+ *
+ * The signature deliberately EXCLUDES output_tokens (2026-07-12): during a long
+ * generation the same turn's output streams UPWARD across successive 5s refreshes
+ * while input/cache stay fixed, so keying on output made every refresh a "new"
+ * signature and defeated the dedup — measured 78x inflation on a long-generation
+ * verifier (nika-intent-keeper) that the output-keyed version let straight through.
+ * A genuinely new turn always changes input and/or cache_read (context grows), so
+ * output is redundant for turn-detection. The logged line still RECORDS output
+ * (first-observed within the turn); cache_read — 97.5% of token cost — is captured
+ * exactly once per turn. Consumers that need exact output should take max(output)
+ * per (session,input,cache_*) key.
  */
 
 export interface TokenUsage {
@@ -19,13 +30,14 @@ export interface TokenUsage {
   cache_read_input_tokens?: number;
 }
 
-/** Signature of a turn's usage as piped by Claude Code (session + the four token
- * counts). Only a genuinely new model turn changes any of these. */
+/** Signature of a turn's usage as piped by Claude Code (session + input + the two
+ * cache counts). output_tokens is deliberately excluded — it streams upward within
+ * one turn and would defeat the dedup (see file header). A genuinely new model turn
+ * changes input and/or cache_read. */
 export function usageSignature(usage: TokenUsage, sessionId: string | null): string {
   return [
     sessionId ?? '',
     usage.input_tokens ?? 0,
-    usage.output_tokens ?? 0,
     usage.cache_creation_input_tokens ?? 0,
     usage.cache_read_input_tokens ?? 0,
   ].join('|');
@@ -41,7 +53,6 @@ export function loggedSignature(lastLine: string | null): string | null {
     return [
       (p.session as string) ?? '',
       (p.input as number) ?? 0,
-      (p.output as number) ?? 0,
       (p.cache_creation as number) ?? 0,
       (p.cache_read as number) ?? 0,
     ].join('|');
@@ -50,10 +61,20 @@ export function loggedSignature(lastLine: string | null): string | null {
   }
 }
 
-/** Decide whether to append a new token_log line. Log when there is no prior line
- * (or it is unparseable) OR the new turn's signature differs from the last
- * logged — i.e. one line per real turn, no statusLine-refresh re-logs. */
-export function shouldLogToken(lastLine: string | null, sig: string): boolean {
-  const prev = loggedSignature(lastLine);
-  return prev === null || prev !== sig;
+/** Decide whether to append a new token_log line. Skip when this turn's signature
+ * matches ANY recent logged line; log otherwise (including when the window is empty
+ * or every line is unparseable — never silently drop a turn on parse failure).
+ *
+ * Checking a WINDOW of recent lines, not just the last one, is what makes this
+ * resilient to same-session snapshot ALTERNATION (2026-07-12): a single session's
+ * statusLine can pipe two completed turns' usage in an A,B,A,B rotation (two
+ * concurrent refresh cycles), so a last-line-only check sees a "new" signature
+ * every line and re-logs — measured 78x on nika-intent-keeper. The window collapses
+ * A,B,A,B to A,B. `recent` accepts a single line for back-compat. */
+export function shouldLogToken(recent: readonly string[] | string | null, sig: string): boolean {
+  const lines = recent == null ? [] : Array.isArray(recent) ? recent : [recent as string];
+  for (const line of lines) {
+    if (loggedSignature(line) === sig) return false;
+  }
+  return true;
 }

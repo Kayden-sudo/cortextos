@@ -24,26 +24,27 @@ const CONTEXT_NOTIFY_THRESHOLD = 250_000;
 const CONTEXT_NOTIFY_DEDUP_MS = 30 * 60 * 1000;
 
 /**
- * Read the last non-empty line of a file cheaply (tail the final 4KB — a token_log
- * line is ~150 bytes, so this always spans several complete lines). Returns null
- * on any error or empty file.
+ * Read the non-empty lines in the final 4KB of a file cheaply (a token_log line is
+ * ~150 bytes, so this spans ~25 complete lines). Returns [] on any error or empty
+ * file. The dedup checks the new turn against this whole window — not just the last
+ * line — so same-session snapshot alternation (A,B,A,B) collapses to A,B instead of
+ * defeating a last-line-only check (see token-log-dedup, 2026-07-12).
  */
-function readLastLine(path: string): string | null {
+function readLastLines(path: string): string[] {
   try {
     const { size } = statSync(path);
-    if (size <= 0) return null;
+    if (size <= 0) return [];
     const readLen = Math.min(size, 4096);
     const fd = openSync(path, 'r');
     try {
       const buf = Buffer.alloc(readLen);
       const n = readSync(fd, buf, 0, readLen, size - readLen);
-      const lines = buf.toString('utf-8', 0, n).split('\n').filter((l) => l.trim());
-      return lines.length ? lines[lines.length - 1] : null;
+      return buf.toString('utf-8', 0, n).split('\n').filter((l) => l.trim());
     } finally {
       closeSync(fd);
     }
   } catch {
-    return null;
+    return [];
   }
 }
 
@@ -117,7 +118,7 @@ async function main(): Promise<void> {
     // lines (10-62x inflation, 2026-06-28). Log one line per real turn: skip when
     // this turn's usage signature equals the last logged line's.
     const sig = usageSignature(usage, data.session_id ?? null);
-    const shouldLog = shouldLogToken(readLastLine(logPath), sig);
+    const shouldLog = shouldLogToken(readLastLines(logPath), sig);
     if (shouldLog) {
       const line = JSON.stringify({
         ts: new Date().toISOString(),

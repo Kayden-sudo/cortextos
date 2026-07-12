@@ -27,13 +27,30 @@ describe('token-log dedup', () => {
     expect(shouldLogToken(logged, usageSignature(usage, 'sess-1'))).toBe(false);
   });
 
-  it('logs a genuinely new turn (any token count changed)', () => {
-    const next = usageSignature({ ...usage, output_tokens: 120, cache_read_input_tokens: 80500 }, 'sess-1');
+  it('logs a genuinely new turn (input/cache count changed)', () => {
+    const next = usageSignature({ ...usage, cache_read_input_tokens: 80500 }, 'sess-1');
     expect(shouldLogToken(logged, next)).toBe(true);
+  });
+
+  it('does NOT re-log when only output grows within one turn (streaming case)', () => {
+    // The 78x-inflation bug (2026-07-12): a long generation streams output upward
+    // across 5s refreshes while input/cache stay fixed. Excluding output from the
+    // signature keeps it one line per turn.
+    const streaming = usageSignature({ ...usage, output_tokens: 4096 }, 'sess-1');
+    expect(shouldLogToken(logged, streaming)).toBe(false);
   });
 
   it('logs when the session changes even if counts match (restart)', () => {
     expect(shouldLogToken(logged, usageSignature(usage, 'sess-2'))).toBe(true);
+  });
+
+  it('skips a re-log that is NOT the immediately previous line (A,B,A alternation)', () => {
+    // The 78x-inflation bug (2026-07-12): one session pipes two completed turns'
+    // usage in an A,B,A,B rotation, so a fresh A is preceded by B. A window check
+    // still finds the earlier A and skips it.
+    const b = JSON.stringify({ session: 'sess-1', input: 131, cache_creation: 1388, cache_read: 548699, output: 849 });
+    const window = [logged, b]; // [A, B]
+    expect(shouldLogToken(window, usageSignature(usage, 'sess-1'))).toBe(false); // fresh A
   });
 
   it('logs the first entry of the day (no prior line)', () => {
@@ -46,6 +63,6 @@ describe('token-log dedup', () => {
   });
 
   it('missing token fields default to 0, not NaN/undefined', () => {
-    expect(usageSignature({}, null)).toBe('|0|0|0|0');
+    expect(usageSignature({}, null)).toBe('|0|0|0');
   });
 });
