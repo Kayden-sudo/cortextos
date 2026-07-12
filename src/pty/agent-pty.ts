@@ -62,6 +62,17 @@ export class AgentPTY {
 
     const cwd = this.config.working_directory || this.env.agentDir || process.cwd();
 
+    // Keeper-reaping fix (analyst+Sam 2026-07-12): the --continue respawn path
+    // spawned a fresh claude WITHOUT reaping the previous one, so orphaned claude
+    // sessions for THIS agent accumulated and were later SIGTERM'd — surfacing as a
+    // crash-event storm (~3min cadence). Before spawning, kill any stale claude proc
+    // that is THIS agent (self-stamped CTX_AGENT_NAME in /proc/<pid>/environ). This
+    // is stricter than the raw kill-by-cwd analyst proposed: CTX_AGENT_NAME is the
+    // agent's true identity, so it never collides when working_directory is a SHARED
+    // tree (a real case here — brain-tree agents share a cwd). At this point this.pty
+    // is null, so any live session of this agent is by definition a stale orphan.
+    await this.reapStaleAgentProcs();
+
     // Build environment variables for the PTY process
     const ptyEnv: Record<string, string> = {
       ...this.getBaseEnv(),
@@ -192,6 +203,48 @@ export class AgentPTY {
         }
       }
     }, 8000);
+  }
+
+  /**
+   * Reap orphaned `claude` processes belonging to THIS agent before respawning.
+   * Identity = the CTX_AGENT_NAME we self-stamp into the PTY env at spawn, read
+   * back from /proc/<pid>/environ — never touches another agent, a worker, or the
+   * daemon (which runs `node`, not `claude`, and carries no CTX_AGENT_NAME of ours).
+   * SIGTERM, 2s grace, then SIGKILL survivors. Best-effort: /proc read races are
+   * ignored. ponytail: Linux-only (/proc); no-op elsewhere — the daemon host is Linux.
+   * Ceiling: relies on /proc/<pid>/environ being readable (true as root); a proc that
+   * scrubbed its environ would be missed — acceptable, the daemon is the only stamper.
+   */
+  private async reapStaleAgentProcs(): Promise<void> {
+    if (platform() !== 'linux') return;
+    const marker = `CTX_AGENT_NAME=${this.env.agentName}\0`;
+    const selfPid = process.pid;
+    const stale: number[] = [];
+    let entries: string[];
+    try { entries = readdirSync('/proc'); } catch { return; }
+    for (const entry of entries) {
+      if (!/^\d+$/.test(entry)) continue;
+      const pid = parseInt(entry, 10);
+      if (pid === selfPid) continue;
+      // Only the claude binary — never node/daemon/shell children.
+      let cmdline: string;
+      try { cmdline = readFileSync(`/proc/${pid}/cmdline`, 'utf-8'); } catch { continue; }
+      const argv0 = cmdline.split('\0')[0] || '';
+      if (!/(^|\/)claude(\.cmd|\.exe)?$/.test(argv0)) continue;
+      // Confirm it is OUR agent via the self-stamped env marker (exact NUL-bounded match).
+      let environ: string;
+      try { environ = readFileSync(`/proc/${pid}/environ`, 'utf-8'); } catch { continue; }
+      if (!environ.includes(marker)) continue;
+      stale.push(pid);
+    }
+    if (stale.length === 0) return;
+    console.warn(`[agent-pty] ${this.env.agentName}: reaping ${stale.length} stale claude orphan(s) before respawn: ${stale.join(', ')}`);
+    for (const pid of stale) { try { process.kill(pid, 'SIGTERM'); } catch { /* already gone */ } }
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    for (const pid of stale) {
+      try { process.kill(pid, 0); } catch { continue; }      // exited on SIGTERM
+      try { process.kill(pid, 'SIGKILL'); } catch { /* raced */ }
+    }
   }
 
   /**
