@@ -19,7 +19,7 @@ import { join } from 'path';
 import { homedir } from 'os';
 import { atomicWriteSync } from '../utils/atomic.js';
 import { usageSignature, shouldLogToken } from './token-log-dedup.js';
-import { usageAgeMs, shouldAlertStaleUsage } from './usage-staleness.js';
+import { usageAgeMs, shouldAlertStaleUsage, shouldAlertSyntheticDark } from './usage-staleness.js';
 
 const CONTEXT_NOTIFY_THRESHOLD = 250_000;
 const CONTEXT_NOTIFY_DEDUP_MS = 30 * 60 * 1000;
@@ -141,7 +141,7 @@ async function main(): Promise<void> {
   // usage would be worse than the blind spot). Guarded so it can never break the hook.
   try {
     const usageLatestPath = join(ctxRoot, 'state', 'usage', 'latest.json');
-    let parsedUsage: { fetched_at?: unknown } | null = null;
+    let parsedUsage: { fetched_at?: unknown; source?: unknown } | null = null;
     let usageMtimeMs: number | null = null;
     try { parsedUsage = JSON.parse(readFileSync(usageLatestPath, 'utf-8')); } catch { /* missing/unparseable */ }
     try { usageMtimeMs = statSync(usageLatestPath).mtimeMs; } catch { /* missing */ }
@@ -156,6 +156,26 @@ async function main(): Promise<void> {
       const ageLabel = Number.isFinite(ageMs) ? `${Math.round(ageMs / 3.6e6)}h old` : 'missing';
       const staleMsg = `USAGE MONITOR STALE: state/usage/latest.json is ${ageLabel} — the 7d cost circuit-breaker is BLIND (reads 0, cannot trip). Repair the usage pipeline (usage-bridge/usage-monitor).`;
       const child = spawn('cortextos', ['bus', 'send-message', 'analyst', 'high', staleMsg], {
+        detached: true,
+        stdio: 'ignore',
+      });
+      child.unref();
+    }
+
+    // Synthetic-dark alert: when the real usage endpoint 429s, the usage-bridge
+    // writes a FRESH synthetic latest.json (source='synthetic_api_dark') so the
+    // breaker stays fed and the staleness guard above stays quiet. That re-hides a
+    // genuinely dark endpoint — the breaker reads a fixed stale value and cannot
+    // catch a real >80% spike. Re-surface it on a slow (daily) cadence so the outage
+    // stays visible without spam. Same fleet-deduped notify-only discipline.
+    const DAILY_MS = 24 * 60 * 60 * 1000;
+    const syntheticNotify = join(ctxRoot, 'state', 'usage', '.synthetic_dark_notified_at'); // fleet-shared dedup
+    let lastSyntheticNotifiedMs: number | null = null;
+    try { lastSyntheticNotifiedMs = statSync(syntheticNotify).mtimeMs; } catch { /* never notified */ }
+    if (shouldAlertSyntheticDark(parsedUsage?.source, lastSyntheticNotifiedMs, nowMs, DAILY_MS)) {
+      atomicWriteSync(syntheticNotify, String(nowMs));
+      const syntheticMsg = 'USAGE API STILL DARK: state/usage/latest.json is synthetic (source=synthetic_api_dark) — real 7d/5h utilization UNKNOWN; the breaker reads a fixed stale value and cannot catch a real >80% spike. Land the OAuth re-auth (pending since 07-05).';
+      const child = spawn('cortextos', ['bus', 'send-message', 'analyst', 'high', syntheticMsg], {
         detached: true,
         stdio: 'ignore',
       });

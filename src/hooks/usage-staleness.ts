@@ -40,3 +40,24 @@ export function shouldAlertStaleUsage(
   if (lastNotifiedMs != null && nowMs - lastNotifiedMs < thresholdMs) return false;
   return true;
 }
+
+/**
+ * Fire a "usage API still dark" alert when latest.json is FRESH but SYNTHETIC.
+ *
+ * When the real usage endpoint 429s, the usage-bridge writes a synthetic latest.json
+ * (used_pct fixed, tag source='synthetic_api_dark') so the breaker stays fed and the
+ * staleness guard above stays quiet (the file is fresh). The tradeoff: a genuinely
+ * dark endpoint becomes SILENT — the breaker reads a fixed stale value and cannot
+ * catch a real >80% spike. This helper re-surfaces that outage on a slow cadence
+ * (daily dedup) so the dark state stays visible without spamming. `lastNotifiedMs`
+ * is null when never notified; re-alerts once `thresholdMs` has elapsed. */
+export function shouldAlertSyntheticDark(
+  source: unknown,
+  lastNotifiedMs: number | null,
+  nowMs: number,
+  thresholdMs: number,
+): boolean {
+  if (source !== 'synthetic_api_dark') return false;
+  if (lastNotifiedMs != null && nowMs - lastNotifiedMs < thresholdMs) return false;
+  return true;
+}

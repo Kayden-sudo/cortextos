@@ -1,9 +1,10 @@
 import { describe, it, expect } from 'vitest';
-import { usageAgeMs, shouldAlertStaleUsage } from '../../../src/hooks/usage-staleness';
+import { usageAgeMs, shouldAlertStaleUsage, shouldAlertSyntheticDark } from '../../../src/hooks/usage-staleness';
 
 const NOW = Date.parse('2026-07-12T12:00:00Z');
 const H = 3600_000;
 const SIX_H = 6 * H;
+const DAY = 24 * H;
 
 describe('usageAgeMs', () => {
   it('uses fetched_at when it is a valid ISO string', () => {
@@ -36,5 +37,21 @@ describe('shouldAlertStaleUsage', () => {
   });
   it('re-alerts once the dedup window has passed', () => {
     expect(shouldAlertStaleUsage(13 * 24 * H, SIX_H, NOW - 7 * H, NOW)).toBe(true);
+  });
+});
+
+describe('shouldAlertSyntheticDark', () => {
+  it('alerts when synthetic and never notified', () => {
+    expect(shouldAlertSyntheticDark('synthetic_api_dark', null, NOW, DAY)).toBe(true);
+  });
+  it('does not alert when the source is a real fetch', () => {
+    expect(shouldAlertSyntheticDark('api', null, NOW, DAY)).toBe(false);
+    expect(shouldAlertSyntheticDark(undefined, null, NOW, DAY)).toBe(false);
+  });
+  it('dedups: no re-alert within the daily window', () => {
+    expect(shouldAlertSyntheticDark('synthetic_api_dark', NOW - 1 * H, NOW, DAY)).toBe(false);
+  });
+  it('re-alerts once the daily window has passed', () => {
+    expect(shouldAlertSyntheticDark('synthetic_api_dark', NOW - 25 * H, NOW, DAY)).toBe(true);
   });
 });
