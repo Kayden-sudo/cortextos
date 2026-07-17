@@ -61,3 +61,8 @@ dashboard/test-*.py
 !community/agents/research-agent/**
 /dashboard/.next-aentry/
 *.bak-pretoken
+
+# Internal ops/dev reports — never committed (SEC-1 L4 gitignore-broadening, adopted 2026-07-17;
+# only piece of the upstream leak-guard with standalone local value. docs/ already ignored above.)
+*INSTALL_REPORT.md
+/PHASE*-REPORT.md
