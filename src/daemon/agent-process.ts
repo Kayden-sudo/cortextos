@@ -22,6 +22,11 @@ export class AgentProcess {
   readonly name: string;
   private env: CtxEnv;
   private config: AgentConfig;
+  // The configured runtime remains the permanent primary. activeRuntime may
+  // temporarily differ while both Claude OAuth subscriptions are capped.
+  private activeRuntime: NonNullable<AgentConfig['runtime']>;
+  private activeModel: string | undefined;
+  private capFallbackActive: boolean = false;
   private pty: AgentPTY | CodexAppServerPTY | null = null;
   private sessionTimer: ReturnType<typeof setTimeout> | null = null;
   private crashCount: number = 0;
@@ -75,6 +80,8 @@ export class AgentProcess {
     this.name = name;
     this.env = env;
     this.config = config;
+    this.activeRuntime = config.runtime || 'claude-code';
+    this.activeModel = config.model;
     if (config.max_crashes_per_day !== undefined) {
       this.maxCrashesPerDay = config.max_crashes_per_day;
     }
@@ -107,13 +114,24 @@ export class AgentProcess {
       writeCortextosEnv(this.env.agentDir, this.env);
     }
 
-    // Determine start mode
-    const mode = this.shouldContinue() ? 'continue' : 'fresh';
+    // Select an effective runtime without mutating the agent's primary config.
+    // When both Claude subscriptions are capped, Claude agents temporarily use
+    // the already-authenticated Codex app-server runtime. A later start after
+    // cap recovery automatically selects the configured Claude runtime again.
+    const runtimeSelection = this.selectRuntimeForStart();
+    this.activeRuntime = runtimeSelection.runtime;
+    this.activeModel = runtimeSelection.config.model;
+    this.capFallbackActive = runtimeSelection.isCapFallback;
+
+    // Determine start mode using the selected runtime's own continuity store.
+    const mode = this.shouldContinue(this.activeRuntime) ? 'continue' : 'fresh';
     const prompt = mode === 'fresh'
       ? this.buildStartupPrompt()
       : this.buildContinuePrompt();
 
-    this.log(`Starting in ${mode} mode`);
+    this.log(
+      `Starting in ${mode} mode (runtime: ${this.activeRuntime}${this.capFallbackActive ? ', Claude cap fallback' : ''})`,
+    );
     this.status = 'starting';
 
     // BUG-040 fix: clear any stale stop request from a previous lifecycle
@@ -130,16 +148,16 @@ export class AgentProcess {
     const logPath = join(this.env.ctxRoot, 'logs', this.name, 'stdout.log');
     ensureDir(join(this.env.ctxRoot, 'logs', this.name));
     this.log(`Log path: ${logPath}`);
-    this.pty = this.config.runtime === 'hermes'
-      ? new HermesPTY(this.env, this.config, logPath)
-      : this.config.runtime === 'codex-app-server'
-        ? new CodexAppServerPTY(this.env, this.config, logPath)
-        : new AgentPTY(this.env, this.config, logPath);
+    this.pty = this.activeRuntime === 'hermes'
+      ? new HermesPTY(this.env, runtimeSelection.config, logPath)
+      : this.activeRuntime === 'codex-app-server'
+        ? new CodexAppServerPTY(this.env, runtimeSelection.config, logPath)
+        : new AgentPTY(this.env, runtimeSelection.config, logPath);
 
     // Issue #330: re-wire the Telegram handle on every start() (session refresh
     // creates a fresh CodexAppServerPTY). Only CodexAppServerPTY uses this — Claude / Hermes
     // typing indicators flow through fast-checker.
-    if (this.config.runtime === 'codex-app-server' && this.telegramApi && this.telegramChatId) {
+    if (this.activeRuntime === 'codex-app-server' && this.telegramApi && this.telegramChatId) {
       (this.pty as CodexAppServerPTY).setTelegramHandle(this.telegramApi, this.telegramChatId);
     }
 
@@ -227,13 +245,13 @@ export class AgentProcess {
 
     if (pty) {
       try {
-        if (this.config.runtime === 'hermes') {
+        if (this.activeRuntime === 'hermes') {
           // Hermes REPL exit: Ctrl+D is the clean exit signal.
           // Hermes has a double-tap guard on Ctrl+C (accidental exit protection),
           // so we use Ctrl+D which exits cleanly on the first press.
           pty.write('\x04'); // Ctrl+D
           await sleep(3000);
-        } else if (this.config.runtime === 'codex-app-server') {
+        } else if (this.activeRuntime === 'codex-app-server') {
           // Codex uses an exec-per-turn model — there is no persistent REPL
           // between turns, so /exit + sleep below are no-ops on CodexAppServerPTY
           // (write() just buffers). The only meaningful stop step is
@@ -385,7 +403,7 @@ export class AgentProcess {
         : undefined,
       sessionStart: this.sessionStart?.toISOString(),
       crashCount: this.crashCount,
-      model: this.config.model,
+      model: this.activeModel,
     };
   }
 
@@ -404,7 +422,7 @@ export class AgentProcess {
   setTelegramHandle(api: TelegramAPI, chatId: string): void {
     this.telegramApi = api;
     this.telegramChatId = chatId;
-    if (this.config.runtime === 'codex-app-server' && this.pty) {
+    if (this.activeRuntime === 'codex-app-server' && this.pty) {
       (this.pty as CodexAppServerPTY).setTelegramHandle(api, chatId);
     }
   }
@@ -441,6 +459,40 @@ export class AgentProcess {
   }
 
   // --- Private methods ---
+
+  /**
+   * Resolve the runtime for this start without mutating config.json or the
+   * in-memory primary config. `codex-default` is an observability label only;
+   * Codex app-server selects the current subscription-supported CLI default.
+   */
+  private selectRuntimeForStart(): {
+    runtime: NonNullable<AgentConfig['runtime']>;
+    config: AgentConfig;
+    isCapFallback: boolean;
+  } {
+    const primaryRuntime = this.config.runtime || 'claude-code';
+    if (primaryRuntime === 'claude-code' && this.isCapModeBothCapped()) {
+      return {
+        runtime: 'codex-app-server',
+        config: {
+          ...this.config,
+          runtime: 'codex-app-server',
+          model: 'codex-default',
+        },
+        isCapFallback: true,
+      };
+    }
+    return {
+      runtime: primaryRuntime,
+      config: this.config,
+      isCapFallback: false,
+    };
+  }
+
+  /** True when this agent's configured primary runtime consumes Claude OAuth. */
+  isClaudePrimary(): boolean {
+    return (this.config.runtime || 'claude-code') === 'claude-code';
+  }
 
   /**
    * Read the tail of this agent's stdout.log without loading the whole file.
@@ -557,20 +609,30 @@ export class AgentProcess {
   }
 
   /**
-   * CAP-PARK an alive-but-wedged agent (the freeze the fast-checker/detector caught
+   * Handle an alive-but-wedged agent (the freeze the fast-checker/detector caught
    * via flatlined last-OUTBOUND age while both subs are capped). Companion to the
-   * handleExit cap-park block, for the case where the wedged PTY never EXITS.
+   * handleExit cap-fallback block, for the case where the wedged PTY never EXITS.
    *
-   * stop() sets stopRequested so the resulting PTY exit is treated as intentional
-   * (handleExit returns early, no crash recovery). We then set status='parked' —
-   * the daemon stays alive, the agent holds ZERO live Claude session against the
-   * capped sub, and resumeFromPark() (driven by the recovery probe) owns the
-   * auto-resume. NOT charged against max_crashes_per_day (a cap is not a crash).
-   * No-op on a dead PTY (handleExit owns dead PTYs).
+   * Claude-primary agents switch to the temporary Codex fallback without mutating
+   * config.json. Non-Claude-primary agents do not consume the capped provider, so
+   * they are ignored. NOT charged against max_crashes_per_day (a cap is not a crash).
    */
   async parkForCap(reason: string): Promise<void> {
     if (!this.isAlive()) {
       this.log('Cap-park requested but PTY is not alive — skipping (handleExit owns dead PTYs).');
+      return;
+    }
+    if (this.isClaudePrimary() && !this.capFallbackActive) {
+      this.log(`CAP_FALLBACK: ${reason}. Switching from Claude to Codex without changing primary config.`);
+      this.appendCrashToRestartsLog(0, 0, 'CAP_FALLBACK');
+      await this.stop();
+      this.status = 'stopped';
+      this.parkReason = '';
+      await this.start();
+      return;
+    }
+    if (!this.isClaudePrimary()) {
+      this.log(`Cap handling skipped for non-Claude primary runtime (${this.config.runtime || 'claude-code'}): ${reason}`);
       return;
     }
     this.log(`CAP_PARK: ${reason}. Stopping the wedged session and parking (no live session, daemon-alive).`);
@@ -599,6 +661,26 @@ export class AgentProcess {
   /** True when the agent is cap-parked (waiting on a sub to recover). */
   isParked(): boolean {
     return this.status === 'parked';
+  }
+
+  /** True while a Claude-primary agent is temporarily running on Codex. */
+  isUsingCapFallback(): boolean {
+    return this.capFallbackActive;
+  }
+
+  /**
+   * Return a temporary Codex fallback session to its configured Claude primary.
+   * Claude and Codex keep independent continuity stores, so the primary resumes
+   * its prior Claude conversation rather than importing Codex thread state.
+   */
+  async restorePrimaryAfterCap(): Promise<void> {
+    if (!this.capFallbackActive) return;
+    this.log('CAP_RECOVERY: Claude subscription recovered — returning from Codex fallback to configured primary.');
+    this.appendCrashToRestartsLog(0, 0, 'CAP_RECOVERY');
+    await this.stop();
+    this.status = 'stopped';
+    this.parkReason = '';
+    await this.start();
   }
 
   private handleExit(exitCode: number): void {
@@ -687,6 +769,27 @@ export class AgentProcess {
       return;
     }
 
+    // A Claude-primary agent that exits while both Claude subscriptions are
+    // capped should fail over immediately instead of entering CAP_PARK. This is
+    // deliberately before crash counters: provider exhaustion is not an agent
+    // crash. start() re-evaluates cap-mode and selects Codex for the next run.
+    if (
+      this.isCapModeBothCapped()
+      && this.isClaudePrimary()
+      && !this.capFallbackActive
+    ) {
+      this.log('CAP_FALLBACK: Claude exited while both subs are capped — starting Codex fallback.');
+      this.appendCrashToRestartsLog(exitCode, 1000, 'CAP_FALLBACK');
+      this.status = 'crashed';
+      this.notifyStatusChange();
+      setTimeout(() => {
+        if (this.status === 'crashed') {
+          this.start().catch(err => this.log(`Codex fallback start failed: ${err}`));
+        }
+      }, 1000);
+      return;
+    }
+
     // CrashLoopPauser (instar-inspired): if a sliding window is configured,
     // check whether the agent is crash-looping before falling through to
     // the legacy daily counter. The window is a more precise signal than
@@ -734,7 +837,7 @@ export class AgentProcess {
     // The recovery probe (watchdog flips cap-mode -> ok) owns the auto-resume,
     // so anti-thrash falls out for free (parked = not calling). This is distinct
     // from 'halted' (crash-loop, stays down) and 'stopped' (user-deregistered).
-    if (this.isCapModeBothCapped()) {
+    if (this.isCapModeBothCapped() && this.isClaudePrimary() && !this.capFallbackActive) {
       this.appendCrashToRestartsLog(exitCode, 0, 'CAP_PARK');
       this.status = 'parked';
       this.parkReason = 'both-capped: crashed while capped — parked instead of respawning into a live (re-wedging) session';
@@ -761,10 +864,10 @@ export class AgentProcess {
     }, backoff);
   }
 
-  private shouldContinue(): boolean {
+  private shouldContinue(runtime: NonNullable<AgentConfig['runtime']>): boolean {
     // Hermes: session continuity is determined by whether the SQLite DB exists.
     // HERMES_HOME env var overrides the default ~/.hermes path.
-    if (this.config.runtime === 'hermes') {
+    if (runtime === 'hermes') {
       const hermesHome = process.env['HERMES_HOME'];
       return hermesDbExists(hermesHome);
     }
@@ -786,7 +889,7 @@ export class AgentProcess {
     // continue-mode → thread/resume timeout → exit_code=0 crash loop
     // (testorg codex-agent crashed 3x with this signature on 2026-05-09,
     // 05-14, and 05-16 before backoff drained the pending resume RPC).
-    if (this.config.runtime === 'codex-app-server') {
+    if (runtime === 'codex-app-server') {
       const threadStatePath = join(
         this.env.ctxRoot,
         'state',
@@ -843,25 +946,29 @@ export class AgentProcess {
     const handoffBlock = this.consumeHandoffBlock();
     const isHandoffRestart = handoffBlock.length > 0;
     this.lastSpawnWasHandoff = isHandoffRestart;
-    // HANDOFF UX: the pickup message MUST be the first action after reading the handoff doc —
-    // before cron restoration, before heartbeat, before anything else. Placing this instruction
-    // immediately after the handoffBlock in the prompt ensures it is not buried.
     const handoffUxOverride = isHandoffRestart
-      ? ' HANDOFF UX: This is a context handoff restart — your memory is intact via the handoff doc. CRITICAL: After reading the handoff document, your VERY FIRST tool call MUST be a Bash call running: cortextos bus send-telegram $CTX_TELEGRAM_CHAT_ID \'back — [what you were just working on]\' — replace the brackets with one brief plain-English sentence about your current state. Do this BEFORE running heartbeat, BEFORE any other tool call. No cron IDs, no status report, no cold-boot phrasing. Do NOT send "Booting up... one moment" (skip AGENTS.md step 1 entirely).'
+      ? ' HANDOFF UX: This is a context handoff restart — your memory is intact via the handoff doc. Do NOT send a Telegram message on startup — proceed silently. Do NOT send "Booting up... one moment" (skip AGENTS.md step 1 entirely).'
       : '';
-    const onlineMessage = isHandoffRestart
+    const onlineMessage = isHandoffRestart || this.activeRuntime === 'codex-app-server'
       ? ''
       : ' Send a Telegram message to the user saying you are back online.';
-    return `You are starting a new session. Current UTC time: ${nowUtc}. Read AGENTS.md and all bootstrap files listed there. External crons are auto-loaded by the daemon — do NOT call CronCreate or CronList for cron restoration.${reminderBlock}${deliverablesBlock}${handoffBlock}${handoffUxOverride}${onlineMessage}${onboardingAppend}`;
+    const fallbackBlock = this.buildCapFallbackPromptBlock();
+    return `You are starting a new session. Current UTC time: ${nowUtc}. Read AGENTS.md and all bootstrap files listed there. External crons are auto-loaded by the daemon — do NOT call CronCreate or CronList for cron restoration.${fallbackBlock}${reminderBlock}${deliverablesBlock}${handoffBlock}${handoffUxOverride}${onlineMessage}${onboardingAppend}`;
   }
 
   private buildContinuePrompt(): string {
     const nowUtc = new Date().toISOString();
     const reminderBlock = this.buildReminderBlock();
     const deliverablesBlock = this.buildDeliverablesBlock();
+    const fallbackBlock = this.buildCapFallbackPromptBlock();
     // Session refresh (--continue) is never a handoff restart.
     this.lastSpawnWasHandoff = false;
-    return `SESSION CONTINUATION: Your CLI process was restarted with --continue to reload configs. Current UTC time: ${nowUtc}. Your full conversation history is preserved. Re-read AGENTS.md and ALL bootstrap files listed there. External crons are auto-loaded by the daemon — do NOT call CronCreate or CronList for cron restoration.${reminderBlock}${deliverablesBlock} Check inbox and process anything pending. Resume normal operations. Do NOT send a "back online" Telegram — a --continue reload is a silent config refresh, not a cold boot (AGENTS.md: --continue needs no user notification). Only message the user if you have a pending reply or a material status change.`;
+    return `SESSION CONTINUATION: Your CLI process was restarted with --continue to reload configs. Current UTC time: ${nowUtc}. Your full conversation history is preserved. Re-read AGENTS.md and ALL bootstrap files listed there. External crons are auto-loaded by the daemon — do NOT call CronCreate or CronList for cron restoration.${fallbackBlock}${reminderBlock}${deliverablesBlock} Check inbox and process anything pending. Resume normal operations. Do NOT send a "back online" Telegram — a --continue reload is a silent config refresh, not a cold boot (AGENTS.md: --continue needs no user notification). Only message the user if you have a pending reply or a material status change.`;
+  }
+
+  private buildCapFallbackPromptBlock(): string {
+    if (!this.capFallbackActive) return '';
+    return ' TEMPORARY RUNTIME FALLBACK: Both Claude subscriptions are capped, so the daemon started you through the ChatGPT-authenticated Codex runtime. Your identity, goals, inbox, memory, tools, and permissions are unchanged. Read AGENTS.md when present; if it is absent, read CLAUDE.md and the bootstrap files it names. Continue the highest-priority in-progress work from memory and inbox. Do not edit config.json to make Codex permanent; the daemon will return you to Claude automatically after recovery.';
   }
 
   /**
@@ -940,7 +1047,7 @@ export class AgentProcess {
    *  - no Telegram handle has been wired (no chat_id configured).
    */
   private maybeSendCodexBootNotification(mode: 'fresh' | 'continue'): void {
-    if (this.config.runtime !== 'codex-app-server') return;
+    if (this.activeRuntime !== 'codex-app-server') return;
     if (mode === 'continue') return;
     if (this.lastSpawnWasHandoff) return;
     if (!this.telegramApi || !this.telegramChatId) return;
@@ -1033,7 +1140,7 @@ export class AgentProcess {
   private appendCrashToRestartsLog(
     exitCode: number,
     backoffMs: number,
-    kind: 'CRASH' | 'HALTED' | 'CRASH_LOOP' | 'IMAGE_POISON_RECOVERY' | 'GARBLE_WEDGE_RECOVERY' | 'CAP_PARK',
+    kind: 'CRASH' | 'HALTED' | 'CRASH_LOOP' | 'IMAGE_POISON_RECOVERY' | 'GARBLE_WEDGE_RECOVERY' | 'CAP_PARK' | 'CAP_FALLBACK' | 'CAP_RECOVERY',
   ): void {
     try {
       const logDir = join(this.env.ctxRoot, 'logs', this.name);

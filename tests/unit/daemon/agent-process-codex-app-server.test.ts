@@ -120,6 +120,54 @@ describe('AgentProcess codex-app-server runtime', () => {
     expect(ap.getStatus().pid).toBe(24680);
   });
 
+  it('uses Codex as a temporary fallback for a Claude primary while both subs are capped', async () => {
+    const capPath = '/tmp/test-ctx/state/oauth/cap-mode';
+    fsMocks.existsSync.mockImplementation((path: string) => path === capPath);
+    fsMocks.readFileSync.mockImplementation((path: string) => {
+      if (path === capPath) return 'both-capped';
+      return '';
+    });
+    const config = { runtime: 'claude-code' as const, model: 'claude-sonnet-4-6' };
+    const ap = new AgentProcess('claude-agent', mockEnv, config);
+
+    await ap.start();
+
+    expect(mockCodexAppServerPty.spawn).toHaveBeenCalledWith(
+      'fresh',
+      expect.stringContaining('TEMPORARY RUNTIME FALLBACK'),
+    );
+    expect(ap.getStatus().model).toBe('codex-default');
+    expect(ap.isUsingCapFallback()).toBe(true);
+    expect(config).toEqual({ runtime: 'claude-code', model: 'claude-sonnet-4-6' });
+  });
+
+  it('returns a temporary Codex fallback to the unchanged Claude primary after cap recovery', async () => {
+    const capPath = '/tmp/test-ctx/state/oauth/cap-mode';
+    let capMode = 'both-capped';
+    fsMocks.existsSync.mockImplementation((path: string) => path === capPath);
+    fsMocks.readFileSync.mockImplementation((path: string) => {
+      if (path === capPath) return capMode;
+      return '';
+    });
+    const ap = new AgentProcess('claude-agent', mockEnv, {
+      runtime: 'claude-code',
+      model: 'claude-sonnet-4-6',
+    });
+    await ap.start();
+    expect(ap.isUsingCapFallback()).toBe(true);
+
+    capMode = 'ok';
+    const restorePromise = ap.restorePrimaryAfterCap();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(capturedOnExit).not.toBeNull();
+    capturedOnExit!(0, 0);
+    await restorePromise;
+
+    expect(mockAgentPty.spawn).toHaveBeenCalledWith('fresh', expect.any(String));
+    expect(ap.getStatus().model).toBe('claude-sonnet-4-6');
+    expect(ap.isUsingCapFallback()).toBe(false);
+  }, 10000);
+
   it('wires Telegram handle to CodexAppServerPTY before start', async () => {
     const ap = new AgentProcess('codex-app-agent', mockEnv, { runtime: 'codex-app-server' });
     const api = { sendChatAction: vi.fn().mockResolvedValue(undefined) };
@@ -228,4 +276,3 @@ describe('AgentProcess codex-app-server runtime', () => {
     expect(mockCodexAppServerPty.spawn).toHaveBeenLastCalledWith('continue', expect.any(String));
   });
 });
-

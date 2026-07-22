@@ -216,8 +216,8 @@ export class AgentManager {
   }
 
   /**
-   * Poll cap-mode on a fixed cadence. While both-capped, park flatlined agents;
-   * on the both-capped -> ok recovery edge, resume every parked agent.
+   * Poll cap-mode on a fixed cadence. While both-capped, move flatlined Claude
+   * agents to Codex fallback; on explicit ok, reconcile them back to primary.
    * 30s cadence is cheap (one file read + a stat per agent) and parks a wedge promptly.
    */
   private startCapMonitor(): void {
@@ -478,6 +478,10 @@ export class AgentManager {
 
     if (mode === 'both-capped') {
       for (const [name, entry] of this.agents) {
+        if (!entry.process.isClaudePrimary()) continue;
+        // Already serving through Codex: do not treat the fallback session as a
+        // flatlined Claude session and park it again.
+        if (entry.process.isUsingCapFallback()) continue;
         const status = entry.process.getStatus();
         if (status.status !== 'running' && status.status !== 'starting') continue;
         const age = lastOutboundAgeMs(this.ctxRoot, name);
@@ -490,14 +494,20 @@ export class AgentManager {
             .catch(err => console.error(`[${name}] parkForCap error:`, err));
         }
       }
-    } else if (this.capPrevMode === 'both-capped') {
-      // Recovery edge: an EXPLICIT 'ok' after a both-capped episode — a sub is
-      // confirmed back. Resume every parked agent (force-fresh).
+    } else {
+      // An EXPLICIT 'ok' confirms a usable Claude subscription. Reconcile on
+      // every ok scan, not only the in-memory edge, so a daemon restart or a
+      // very fast cap recovery cannot strand agents on fallback indefinitely.
+      // The called methods are idempotent for agents already on primary.
       for (const [name, entry] of this.agents) {
         if (entry.process.isParked()) {
           await entry.process
             .resumeFromPark()
             .catch(err => console.error(`[${name}] resumeFromPark error:`, err));
+        } else if (entry.process.isUsingCapFallback()) {
+          await entry.process
+            .restorePrimaryAfterCap()
+            .catch(err => console.error(`[${name}] restorePrimaryAfterCap error:`, err));
         }
       }
     }

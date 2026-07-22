@@ -18,6 +18,10 @@ vi.mock('../../../src/pty/agent-pty.js', () => ({
   AgentPTY: function AgentPTY() { return mockPty; },
 }));
 
+vi.mock('../../../src/pty/codex-app-server-pty.js', () => ({
+  CodexAppServerPTY: function CodexAppServerPTY() { return mockPty; },
+}));
+
 const mockInjectMessage = vi.fn();
 vi.mock('../../../src/pty/inject.js', () => ({
   injectMessage: mockInjectMessage,
@@ -108,6 +112,14 @@ beforeEach(() => {
 });
 
 describe('AgentProcess - BUG-011 fix (stop awaits PTY exit)', () => {
+  it('keeps the normal online-message instruction on fresh Claude starts', async () => {
+    const ap = new AgentProcess('alice', mockEnv, { runtime: 'claude-code' });
+    await ap.start();
+
+    const prompt = mockPty.spawn.mock.calls[0]?.[1] ?? '';
+    expect(prompt).toContain('Send a Telegram message to the user saying you are back online.');
+  });
+
   it('stop() awaits the PTY exit handler before resolving', async () => {
     const ap = new AgentProcess('alice', mockEnv, {});
     await ap.start();
@@ -474,7 +486,7 @@ describe('AgentProcess - garble-wedge auto-recovery', () => {
   });
 });
 
-describe('AgentProcess - cap-park (Problem A: both-capped wedge)', () => {
+describe('AgentProcess - Claude cap fallback', () => {
   // Make existsSync/readFileSync answer for the cap-mode flag path only.
   const setCapMode = (capped: boolean) => {
     fsMocks.existsSync.mockImplementation((p: any) => capped && String(p).includes('oauth/cap-mode'));
@@ -482,30 +494,45 @@ describe('AgentProcess - cap-park (Problem A: both-capped wedge)', () => {
       String(p).includes('oauth/cap-mode') ? 'both-capped' : '');
   };
 
-  it('ASSERT 1+2: a crash WHILE both-capped PARKS (no respawn) — distinct from crashed', async () => {
-    const ap = new AgentProcess('alice', mockEnv, {});
-    await ap.start();
-    expect(ap.getStatus().status).toBe('running');
+  it('a Claude crash while both-capped starts Codex fallback instead of parking', async () => {
+    vi.useFakeTimers();
+    try {
+      const ap = new AgentProcess('alice', mockEnv, {});
+      await ap.start();
+      const spawnsBefore = mockPty.spawn.mock.calls.length;
+      setCapMode(true);
 
-    const spawnsBefore = mockPty.spawn.mock.calls.length;
-    setCapMode(true);
-    // Real crash (unintentional exit) while both subs are capped.
-    capturedOnExit!(1, 0);
+      capturedOnExit!(1, 0);
+      expect(ap.getStatus().status).toBe('crashed');
+      await vi.advanceTimersByTimeAsync(1000);
 
-    // Parked: NOT 'crashed', and NO new live session spawned (zero live capped session).
-    expect(ap.getStatus().status).toBe('parked');
-    expect(mockPty.spawn.mock.calls.length).toBe(spawnsBefore); // no respawn-into-live
+      expect(ap.getStatus().status).toBe('running');
+      expect(ap.getStatus().model).toBe('codex-default');
+      expect(ap.isUsingCapFallback()).toBe(true);
+      expect(mockPty.spawn.mock.calls.length).toBeGreaterThan(spawnsBefore);
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
   });
 
-  it('ASSERT 4a: a genuine crash-LOOP still HALTS even when capped (park does not mask a real loop)', async () => {
-    const ap = new AgentProcess('alice', mockEnv, { crash_window: { seconds: 300, max_crashes: 2 } });
-    await ap.start();
-    setCapMode(true);
+  it('provider cap fallback does not charge the agent crash-loop budget', async () => {
+    vi.useFakeTimers();
+    try {
+      const ap = new AgentProcess('alice', mockEnv, { crash_window: { seconds: 300, max_crashes: 2 } });
+      await ap.start();
+      setCapMode(true);
 
-    capturedOnExit!(1, 0); // crash #1 within window -> parked (loop not yet full)
-    expect(ap.getStatus().status).toBe('parked');
-    capturedOnExit!(1, 0); // crash #2 fills the window -> HALTED wins over park
-    expect(ap.getStatus().status).toBe('halted');
+      capturedOnExit!(1, 0);
+      await vi.advanceTimersByTimeAsync(1000);
+
+      expect(ap.getStatus().status).toBe('running');
+      expect(ap.getStatus().crashCount).toBe(0);
+      expect(ap.isUsingCapFallback()).toBe(true);
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
   });
 
   it('ASSERT 4b: NOT-capped crash recovers normally (cap-park does not break crash recovery)', async () => {
@@ -516,30 +543,47 @@ describe('AgentProcess - cap-park (Problem A: both-capped wedge)', () => {
     expect(ap.getStatus().status).toBe('crashed'); // backoff-respawn scheduled, not parked
   });
 
-  it('ASSERT 3: parkForCap parks an ALIVE wedged agent; resumeFromPark brings it back fresh', async () => {
+  it('an alive wedged Claude session switches to Codex and later returns to Claude primary', async () => {
     const ap = new AgentProcess('alice', mockEnv, {});
     await ap.start();
     expect(ap.getStatus().status).toBe('running');
+    setCapMode(true);
 
-    // Park an alive (wedged) agent — stop() awaits the PTY exit, fire it mid-stop.
+    // Stop the alive wedged Claude session, then start through Codex.
     const parkPromise = ap.parkForCap('both-capped + flatlined');
     await new Promise(r => setTimeout(r, 100));
     capturedOnExit!(0, 0);
     await parkPromise;
-    expect(ap.getStatus().status).toBe('parked');
-    expect(ap.isParked()).toBe(true);
+    expect(ap.getStatus().status).toBe('running');
+    expect(ap.isUsingCapFallback()).toBe(true);
     expect(mockPty.kill).toHaveBeenCalled(); // the wedged session was actually stopped
 
-    // Resume after recovery — fresh session (force-fresh armed, NOT --continue).
+    // Return to the unchanged Claude primary after explicit cap recovery.
+    setCapMode(false);
     const spawnsBefore = mockPty.spawn.mock.calls.length;
-    await ap.resumeFromPark();
+    const restorePromise = ap.restorePrimaryAfterCap();
+    await new Promise(r => setTimeout(r, 100));
+    capturedOnExit!(0, 0);
+    await restorePromise;
     expect(mockPty.spawn.mock.calls.length).toBeGreaterThan(spawnsBefore);
     expect(ap.getStatus().status).toBe('running');
-    expect(ap.isParked()).toBe(false);
-    expect(
-      fsMocks.writeFileSync.mock.calls.some((c: any[]) => String(c[0]).includes('.force-fresh')),
-    ).toBe(true);
+    expect(ap.getStatus().model).toBeUndefined();
+    expect(ap.isUsingCapFallback()).toBe(false);
   }, 15000);
+
+  it('does not cap-handle a non-Claude primary runtime', async () => {
+    const ap = new AgentProcess('alice', mockEnv, { runtime: 'codex-app-server' });
+    await ap.start();
+    setCapMode(true);
+    const spawnsBefore = mockPty.spawn.mock.calls.length;
+
+    await ap.parkForCap('both-capped + flatlined');
+
+    expect(ap.getStatus().status).toBe('running');
+    expect(ap.isUsingCapFallback()).toBe(false);
+    expect(mockPty.spawn.mock.calls.length).toBe(spawnsBefore);
+    expect(mockPty.kill).not.toHaveBeenCalled();
+  });
 
   it('resumeFromPark is a no-op when the agent is not parked', async () => {
     const ap = new AgentProcess('alice', mockEnv, {});
