@@ -1,7 +1,7 @@
-import { appendFileSync, existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'fs';
+import { appendFileSync, existsSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'fs';
 import { join, sep } from 'path';
 import { homedir } from 'os';
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import type { AgentConfig, AgentStatus, CtxEnv } from '../types/index.js';
 import { AgentPTY } from '../pty/agent-pty.js';
 import { CodexAppServerPTY } from '../pty/codex-app-server-pty.js';
@@ -782,6 +782,45 @@ export class AgentProcess {
 
   validateProviderTransitionMaterial(expectedRevision: number, snapshot: MaterialSnapshot): void {
     this.providerTransition().assertMaterialState(expectedRevision, snapshot);
+  }
+
+  /** Capture transition material from daemon-owned durable paths, never from an operator assertion. */
+  captureProviderTransitionMaterialSnapshot(sharedWriters = this.readProviderTransition()?.shared_writers ?? []): MaterialSnapshot {
+    const inboxPath = join(this.env.ctxRoot, 'inbox', this.name);
+    const outboxPath = join(this.env.ctxRoot, 'outbox', this.name);
+    const cronPath = join(this.env.ctxRoot, 'state', this.name, 'crons.json');
+    const taskPath = join(this.env.ctxRoot, 'orgs', this.env.org, 'tasks');
+    const gatePath = join(this.env.ctxRoot, 'orgs', this.env.org, 'approvals');
+    const ids = (path: string): string[] => {
+      try { return readdirSync(path).filter(name => !name.startsWith('.')).sort(); } catch { return []; }
+    };
+    const fingerprint = (path: string): string => existsSync(path)
+      ? ProviderTransitionCheckpoint.fingerprintPath(path)
+      : createHash('sha256').update(`missing:${path}`).digest('hex');
+    const inboxIds = ids(inboxPath);
+    const outboxIds = ids(outboxPath);
+    const cronIds: string[] = [];
+    try {
+      const parsed = JSON.parse(readFileSync(cronPath, 'utf8')) as { crons?: Array<{ name?: unknown; enabled?: unknown }> } | Array<{ name?: unknown; enabled?: unknown }>;
+      const crons = Array.isArray(parsed) ? parsed : (parsed.crons ?? []);
+      for (const cron of crons) if (cron.enabled !== false && typeof cron.name === 'string') cronIds.push(cron.name);
+      cronIds.sort();
+    } catch { /* missing/corrupt cron state is represented by its fingerprint */ }
+    const watchedPaths = [inboxPath, outboxPath, cronPath, taskPath, gatePath].filter(existsSync);
+    const fp = (values: string[]): string => createHash('sha256').update(JSON.stringify(values)).digest('hex');
+    return {
+      inbox_cursor: fp(inboxIds),
+      outbox_cursor: fp(outboxIds),
+      cron_cursor: fingerprint(cronPath),
+      filesystem_fingerprint: fp(watchedPaths.map(fingerprint)),
+      task_fingerprint: fingerprint(taskPath),
+      gate_fingerprint: fingerprint(gatePath),
+      worker_fingerprint: fp(sharedWriters.map(w => `${w.agent}:${w.state}:${w.head ?? ''}:${w.dirty_fingerprint ?? ''}`)),
+      pending_inbox_ids: inboxIds,
+      pending_outbox_ids: outboxIds,
+      pending_cron_ids: cronIds,
+      watched_paths: watchedPaths.map(path => ({ path, sha256: fingerprint(path) })),
+    };
   }
 
   readProviderTransition(): ProviderTransitionRecord | null {

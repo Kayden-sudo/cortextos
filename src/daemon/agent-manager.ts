@@ -470,7 +470,7 @@ export class AgentManager {
   private async runCapScan(): Promise<void> {
     // Automatic post-freeze invalidation. Every cap scan checks the exact watched inbox/outbox/cron/task/gate/
     // workspace paths captured in the approved material snapshot; drift CAS-invalidates and unfreezes.
-    for (const [, entry] of this.agents) entry.process.pollProviderTransitionMaterialWatch();
+    this.pollProviderTransitionMaterial();
     const mode = this.readCapMode();
     const STALE_MS = Number(process.env.CAP_PARK_STALE_MS || 5 * 60 * 1000);
 
@@ -516,6 +516,11 @@ export class AgentManager {
       }
     }
     this.capPrevMode = mode;
+  }
+
+  /** Production cadence hook: actively invalidate any frozen transition whose durable material drifted. */
+  pollProviderTransitionMaterial(): void {
+    for (const [, entry] of this.agents) entry.process.pollProviderTransitionMaterialWatch();
   }
 
   /**
@@ -1452,17 +1457,29 @@ export class AgentManager {
     const revision = Number(data.revision);
     if (!Number.isInteger(revision) || revision < 1) throw new Error('valid transition revision required');
     switch (action) {
-      case 'begin': return entry.process.beginProviderTransitionCheckpoint(revision, data.input as unknown as QuiescenceInput);
-      case 'checkpoint': return entry.process.checkpointProviderTransition(revision, data.input as unknown as CheckpointInput);
+      case 'begin': {
+        const input = data.input as unknown as QuiescenceInput;
+        return entry.process.beginProviderTransitionCheckpoint(revision, {
+          ...input, materialSnapshot: entry.process.captureProviderTransitionMaterialSnapshot(input.sharedWriters),
+        });
+      }
+      case 'checkpoint': {
+        const input = data.input as unknown as CheckpointInput;
+        return entry.process.checkpointProviderTransition(revision, {
+          ...input, materialSnapshot: entry.process.captureProviderTransitionMaterialSnapshot(input.sharedWriters),
+        });
+      }
       case 'approve': return entry.process.approveProviderTransition(revision, String(data.actor), String(data.hash));
       case 'cutover': return entry.process.cutoverProviderTransition(revision, String(data.hash));
       case 'target-ready': return entry.process.targetReadyProviderTransition(revision, String(data.target_session_id), String(data.runtime), String(data.hash));
       case 'restore-verified': return entry.process.restoreVerifiedProviderTransition(revision, String(data.actor), String(data.hash));
-      case 'reconcile-queues': return entry.process.reconcileProviderTransitionQueues(revision, String(data.actor), data.snapshot as unknown as MaterialSnapshot);
+      case 'reconcile-queues': return entry.process.reconcileProviderTransitionQueues(
+        revision, String(data.actor), entry.process.captureProviderTransitionMaterialSnapshot(),
+      );
       case 'release': return entry.process.releaseProviderTransition(revision, String(data.actor), String(data.hash));
       case 'timeout': return entry.process.timeoutProviderTransitionCheckpoint(revision, data.now == null ? undefined : String(data.now));
       case 'material-check':
-        entry.process.validateProviderTransitionMaterial(revision, data.snapshot as unknown as MaterialSnapshot);
+        entry.process.validateProviderTransitionMaterial(revision, entry.process.captureProviderTransitionMaterialSnapshot());
         return entry.process.readProviderTransition()!;
       default: throw new Error(`unsupported provider transition action: ${action}`);
     }

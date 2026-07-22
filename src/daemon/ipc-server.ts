@@ -506,7 +506,7 @@ export class IPCServer {
           try {
             const request: IPCRequest = JSON.parse(data);
             data = '';
-            this.handleRequest(request, socket);
+            void this.handleRequest(request, socket);
           } catch {
             // Incomplete JSON, wait for more data
           }
@@ -567,7 +567,7 @@ export class IPCServer {
   /**
    * Handle an incoming IPC request.
    */
-  private handleRequest(request: IPCRequest, socket: Socket): void {
+  private async handleRequest(request: IPCRequest, socket: Socket): Promise<void> {
     // BUG-015: log every incoming IPC request with its source so we can
     // trace which CLI command triggered which daemon action. The source
     // field is populated by CLI clients (cortextos enable / disable / stop
@@ -744,9 +744,8 @@ export class IPCServer {
           } else if (request.source !== 'cortextos bus provider-transition-control') {
             response = { success: false, error: 'provider-transition-control requires the privileged bus command' };
           } else {
-            this.agentManager.controlProviderTransition(request.agent, action, request.data ?? {})
-              .catch(err => console.error(`[ipc] provider-transition-control failed:`, err));
-            response = { success: true, data: `Provider transition ${action} accepted for ${request.agent}` };
+            const record = await this.agentManager.controlProviderTransition(request.agent, action, request.data ?? {});
+            response = { success: true, data: record };
           }
           break;
         }

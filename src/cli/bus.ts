@@ -2152,7 +2152,7 @@ busCommand
     const resp = await ipc.send({ type: 'provider-transition-control', agent,
       data: { ...data, action }, source: 'cortextos bus provider-transition-control' });
     if (!resp.success) throw new Error(resp.error || 'provider transition control failed');
-    console.log(String(resp.data));
+    console.log(JSON.stringify(resp.data, null, 2));
   });
 
 busCommand
