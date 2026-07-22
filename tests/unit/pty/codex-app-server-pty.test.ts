@@ -512,6 +512,27 @@ describe('CodexAppServerPTY extractTelegramPayload media types', () => {
     }).extractTelegramPayload(content);
   }
 
+  it('callback: preserves callback_data together with message_id', () => {
+    const inject = `=== TELEGRAM from Liam (chat_id:7902084931) ===
+callback_data: vok:972d3fbc-8845-445e-882e-a29f5279f271
+message_id: 518
+Reply using: cortextos bus send-telegram 7902084931 '<your reply>'
+`;
+    const out = extractWithDirective(inject);
+    expect(out?.payload).toBe(
+      'callback_data: vok:972d3fbc-8845-445e-882e-a29f5279f271\nmessage_id: 518',
+    );
+    expect(out?.replyDirective).toContain('cortextos bus send-telegram 7902084931');
+  });
+
+  it('callback: preserves callback_data when Telegram omits message_id', () => {
+    const inject = `=== TELEGRAM from Liam (chat_id:7902084931) ===
+callback_data: vok:240d25d0-1093-4248-b747-e7bf9a51ee87
+Reply using: cortextos bus send-telegram 7902084931 '<your reply>'
+`;
+    expect(extract(inject)).toBe('callback_data: vok:240d25d0-1093-4248-b747-e7bf9a51ee87');
+  });
+
   it('photo: surfaces both caption and local_file path', () => {
     const inject = `=== TELEGRAM PHOTO from James (chat_id:7940429114) ===
 caption:

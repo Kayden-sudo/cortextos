@@ -303,6 +303,16 @@ export class CodexAppServerPTY {
       .map((line) => line.trim())
       .filter((line) => line.length > 0);
 
+    // Fast-checker's unhandled Telegram callback envelope is deliberately
+    // multi-line. Preserve the decision and its source message together;
+    // the generic fallback below returns only the final eligible line and
+    // previously reduced callbacks to `message_id: ...`, dropping the action.
+    const callbackDataLine = lines.find((line) => line.startsWith('callback_data:'));
+    if (callbackDataLine) {
+      const messageIdLine = lines.find((line) => line.startsWith('message_id:'));
+      return wrap([callbackDataLine, messageIdLine].filter(Boolean).join('\n'));
+    }
+
     for (let i = lines.length - 1; i >= 0; i -= 1) {
       const line = lines[i];
       if (line.startsWith('=== TELEGRAM')) continue;
