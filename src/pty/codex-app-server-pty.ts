@@ -118,6 +118,9 @@ export class CodexAppServerPTY {
   private _threadStatePath: string;
   private _socketPointerPath: string;
   private _threadId: string | null = null;
+  // Token usage updates are snapshots and may repeat during one turn. Keep the
+  // latest snapshot and emit exactly one accounting row on turn completion.
+  private _pendingTokenUsageParams: Record<string, unknown> | null = null;
   private _telegramApi: TelegramAPI | null = null;
   private _chatId: string | null = null;
   private _typingLastSent = 0;
@@ -663,10 +666,15 @@ export class CodexAppServerPTY {
         }
         break;
       case 'turn/started':
+        this._pendingTokenUsageParams = null;
         this.maybeFireTyping();
         this._outputBuffer.push('[codex-app-server] turn started\n');
         break;
       case 'turn/completed':
+        if (this._pendingTokenUsageParams) {
+          this.appendCodexTokenLog(this._pendingTokenUsageParams);
+          this._pendingTokenUsageParams = null;
+        }
         this.writeIdleFlag();
         this._outputBuffer.push('[codex-app-server] turn completed\n');
         this.resolveTurnCompletion();
@@ -701,7 +709,7 @@ export class CodexAppServerPTY {
         break;
       case 'thread/tokenUsage/updated':
         this.writeContextStatus(params);
-        this.appendCodexTokenLog(params);
+        this._pendingTokenUsageParams = params;
         this._outputBuffer.push(`[codex-app-server:event] ${method}\n`);
         break;
       case 'warning':

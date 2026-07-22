@@ -1061,6 +1061,10 @@ describe('CodexAppServerPTY thread/tokenUsage/updated → codex-tokens.jsonl', (
       method: 'thread/tokenUsage/updated',
       params: { threadId: 'thread-9', turnId, tokenUsage },
     });
+    (pty as unknown as { handleRpcMessage(message: unknown): void }).handleRpcMessage({
+      method: 'turn/completed',
+      params: { threadId: 'thread-9', turn: { id: turnId } },
+    });
   }
 
   function lastAppendedEntry(): Record<string, unknown> | null {
@@ -1093,6 +1097,36 @@ describe('CodexAppServerPTY thread/tokenUsage/updated → codex-tokens.jsonl', (
     expect(entry.session_id).toBe('thread-9');
     expect(entry.turn_id).toBe('turn-1');
     expect(typeof entry.timestamp).toBe('string');
+  });
+
+  it('emits only the latest snapshot once when a turn completes', () => {
+    const pty = new CodexAppServerPTY(mockEnv, {});
+    (pty as unknown as { _threadId: string })._threadId = 'thread-9';
+    const handle = (message: unknown) =>
+      (pty as unknown as { handleRpcMessage(message: unknown): void }).handleRpcMessage(message);
+    handle({
+      method: 'thread/tokenUsage/updated',
+      params: {
+        threadId: 'thread-9', turnId: 'turn-1',
+        tokenUsage: { last: { cachedInputTokens: 10, inputTokens: 100, outputTokens: 5, totalTokens: 115 } },
+      },
+    });
+    handle({
+      method: 'thread/tokenUsage/updated',
+      params: {
+        threadId: 'thread-9', turnId: 'turn-1',
+        tokenUsage: { last: { cachedInputTokens: 20, inputTokens: 200, outputTokens: 10, totalTokens: 230 } },
+      },
+    });
+    expect(fsMocks.appendFileSync).not.toHaveBeenCalled();
+    handle({ method: 'turn/completed', params: { threadId: 'thread-9', turn: { id: 'turn-1' } } });
+    expect(fsMocks.appendFileSync).toHaveBeenCalledTimes(1);
+    expect(lastAppendedEntry()).toMatchObject({
+      input_tokens: 200,
+      output_tokens: 10,
+      cache_read_tokens: 20,
+      turn_id: 'turn-1',
+    });
   });
 
   it('defaults model to gpt-5-codex when config.model is unset', () => {
