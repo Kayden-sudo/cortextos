@@ -270,7 +270,10 @@ export class ProviderTransitionCheckpoint {
 
     const handoffDir = join(this.workspace, 'memory', 'handoffs');
     ensureDir(handoffDir);
-    const finalPath = join(handoffDir, `provider-transition-${record.transition_id}.md`);
+    // A material invalidation deliberately preserves prior immutable evidence.
+    // Bind each retry to its CAS revision so O_EXCL sidecars can never collide
+    // with an invalidated attempt for the same transition id.
+    const finalPath = join(handoffDir, `provider-transition-${record.transition_id}-r${record.revision}.md`);
     const tempPath = `${finalPath}.tmp-${process.pid}-${randomUUID()}`;
     const fd = openSync(tempPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
     try {
@@ -431,7 +434,18 @@ export class ProviderTransitionCheckpoint {
 
   defer(expectedRevision: number, reason: string): ProviderTransitionRecord {
     const record = this.expect('requested', expectedRevision);
-    const next = { ...record, revision: record.revision + 1, defer_reason: reason };
+    const next = {
+      ...record,
+      revision: record.revision + 1,
+      defer_reason: reason,
+      injection_frozen: false,
+      checkpoint_request_at: null,
+      checkpoint_deadline_at: null,
+      checkpoint_request_count: 0,
+      material_snapshot: null,
+      shared_writers: [],
+      in_flight_actions: [],
+    };
     this.atomicRecord(next);
     return next;
   }

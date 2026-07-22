@@ -158,6 +158,9 @@ describe('AgentProcess codex-app-server runtime', () => {
     fsMocks.existsSync.mockImplementation((path: string) => path === capPath);
     fsMocks.readFileSync.mockImplementation((path: string) => {
       if (path === capPath) return capMode;
+      if (path.endsWith('codex-app-server-thread.json')) return JSON.stringify({ thread_id: 'codex-thread' });
+      if (path.endsWith('context_status.json')) return JSON.stringify({ session_id: 'codex-thread' });
+      if (path.endsWith('codex-tokens.jsonl')) return `${JSON.stringify({ session_id: 'codex-thread', turn_id: 'turn-9' })}\n`;
       return '';
     });
     const ap = new AgentProcess('claude-agent', mockEnv, {

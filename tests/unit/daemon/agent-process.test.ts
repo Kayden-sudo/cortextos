@@ -571,6 +571,12 @@ describe('AgentProcess - Claude cap fallback', () => {
 
     // Explicit recovery creates a checkpoint intent; lifecycle stays on Codex.
     setCapMode(false);
+    fsMocks.readFileSync.mockImplementation((path: string) => {
+      if (String(path).endsWith('codex-app-server-thread.json')) return JSON.stringify({ thread_id: 'codex-thread' });
+      if (String(path).endsWith('context_status.json')) return JSON.stringify({ session_id: 'codex-thread' });
+      if (String(path).endsWith('codex-tokens.jsonl')) return `${JSON.stringify({ session_id: 'codex-thread', turn_id: 'turn-9' })}\n`;
+      return '';
+    });
     const spawnsBefore = mockPty.spawn.mock.calls.length;
     await ap.restorePrimaryAfterCap();
     expect(mockPty.spawn.mock.calls.length).toBe(spawnsBefore);

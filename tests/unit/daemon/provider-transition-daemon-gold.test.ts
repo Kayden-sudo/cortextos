@@ -37,6 +37,35 @@ afterEach(() => {
 });
 
 describe('provider transition daemon gold', () => {
+  it('unfreezes ordinary daemon injection after the bounded checkpoint timeout', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'provider-daemon-timeout-')); roots.push(root);
+    const workspace = join(root, 'orgs/cortex/agents/nika'); mkdirSync(workspace, { recursive: true });
+    const stateDir = join(root, 'state/nika'); mkdirSync(join(root, 'state/oauth'), { recursive: true });
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(join(root, 'logs/nika'), { recursive: true });
+    writeFileSync(join(root, 'state/oauth/cap-mode'), 'both-capped');
+    writeFileSync(join(stateDir, 'codex-app-server-thread.json'), JSON.stringify({ thread_id: 'codex-thread' }));
+    writeFileSync(join(stateDir, 'context_status.json'), JSON.stringify({ session_id: 'codex-thread' }));
+    writeFileSync(join(root, 'logs/nika/codex-tokens.jsonl'), `${JSON.stringify({ session_id: 'codex-thread', turn_id: 'turn-9' })}\n`);
+    const env = { instanceId: 'test', ctxRoot: root, frameworkRoot: root, agentName: 'nika', agentDir: workspace, org: 'cortex', projectRoot: root };
+    const process = new AgentProcess('nika', env, { runtime: 'claude-code' });
+    await process.start();
+    await process.restorePrimaryAfterCap();
+    const intent = process.readProviderTransition()!;
+    const snapshot = { inbox_cursor: 'i1', outbox_cursor: 'o1', cron_cursor: 'c1', filesystem_fingerprint: 'fs1',
+      task_fingerprint: 'task1', gate_fingerprint: 'closed', worker_fingerprint: 'idle',
+      pending_inbox_ids: [], pending_outbox_ids: [], pending_cron_ids: [] };
+    const begun = process.beginProviderTransitionCheckpoint(intent.revision, {
+      idle: true, sharedWriters: [], inFlightActions: [], materialSnapshot: snapshot,
+      now: '2026-07-22T17:00:00.000Z',
+    });
+    expect(process.injectMessageDetailed('ordinary while frozen').ok).toBe(false);
+    const timedOut = process.timeoutProviderTransitionCheckpoint(begun.revision, '2026-07-22T17:05:01.000Z');
+    expect(timedOut.injection_frozen).toBe(false);
+    expect(process.injectMessageDetailed('ordinary after timeout').ok).toBe(true);
+    expect(codex.write).toHaveBeenCalledTimes(2); // one privileged checkpoint request, then ordinary work
+  });
+
   it('drives separate runtimes through all receipts with one protocol injection and no product action', async () => {
     const root = mkdtempSync(join(tmpdir(), 'provider-daemon-gold-')); roots.push(root);
     const workspace = join(root, 'orgs/cortex/agents/nika'); mkdirSync(workspace, { recursive: true });
@@ -44,7 +73,9 @@ describe('provider transition daemon gold', () => {
     mkdirSync(stateDir, { recursive: true });
     writeFileSync(join(root, 'state/oauth/cap-mode'), 'both-capped');
     writeFileSync(join(stateDir, 'codex-app-server-thread.json'), JSON.stringify({ thread_id: 'codex-thread' }));
-    writeFileSync(join(stateDir, 'context_status.json'), JSON.stringify({ session_id: 'codex-thread', turn_id: 'turn-9' }));
+    writeFileSync(join(stateDir, 'context_status.json'), JSON.stringify({ session_id: 'codex-thread' }));
+    mkdirSync(join(root, 'logs/nika'), { recursive: true });
+    writeFileSync(join(root, 'logs/nika/codex-tokens.jsonl'), `${JSON.stringify({ session_id: 'codex-thread', turn_id: 'turn-9' })}\n`);
     const env = { instanceId: 'test', ctxRoot: root, frameworkRoot: root, agentName: 'nika', agentDir: workspace, org: 'cortex', projectRoot: root };
     const process = new AgentProcess('nika', env, { runtime: 'claude-code' });
     await process.start();
@@ -53,6 +84,7 @@ describe('provider transition daemon gold', () => {
 
     const machine = new ProviderTransitionCheckpoint(root, 'nika', workspace);
     const intent = machine.read()!;
+    expect(intent.source_last_completed_turn_id).toBe('turn-9');
     const snapshot = { inbox_cursor: 'i1', outbox_cursor: 'o1', cron_cursor: 'c1', filesystem_fingerprint: 'fs1',
       task_fingerprint: 'task1', gate_fingerprint: 'all-product-gates-closed', worker_fingerprint: 'writers-clean',
       pending_inbox_ids: ['in-2'], pending_outbox_ids: ['out-2'], pending_cron_ids: ['cron-2'] };
@@ -85,4 +117,3 @@ describe('provider transition daemon gold', () => {
     ]);
   });
 });
-

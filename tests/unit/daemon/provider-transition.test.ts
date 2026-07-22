@@ -116,6 +116,14 @@ describe('provider-transition protocol tests 1-22', () => {
     expect(deferred.injection_frozen).toBe(false);
   });
 
+  it('2b explicit defer unfreezes normal work and clears the privileged request lease', () => {
+    const x = setup();
+    const deferred = x.machine.defer(x.requested.revision, 'operator deferred');
+    expect(deferred.injection_frozen).toBe(false);
+    expect(deferred.checkpoint_request_count).toBe(0);
+    expect(deferred.checkpoint_deadline_at).toBeNull();
+  });
+
   it('3 validates session, turn, mtime, non-empty bytes and hash', () => {
     const x = setup();
     expect(() => x.machine.checkpoint(x.requested.revision, { ...x.input, sourceSessionId: 'wrong' })).toThrow('session mismatch');
@@ -217,6 +225,25 @@ describe('provider-transition protocol tests 1-22', () => {
     expect(statSync(x.checkpoint.checkpoint_path!).mtimeMs).toBeLessThanOrEqual(statSync(x.checkpoint.checkpoint_sidecar_path!).mtimeMs);
     expect(statSync(x.checkpoint.checkpoint_sidecar_path!).mode & 0o222).toBe(0);
     expect(readFileSync(x.checkpoint.checkpoint_sidecar_path!, 'utf8')).toContain(x.checkpoint.checkpoint_sha256!);
+  });
+
+  it('17b retries after invalidation without colliding with retained immutable evidence', () => {
+    const first = checkpointed();
+    const firstPath = first.checkpoint.checkpoint_path!;
+    const reset = first.machine.invalidate(first.checkpoint.revision, 'material changed');
+    const begun = first.machine.beginCheckpoint(reset.revision, {
+      idle: true, sharedWriters: [], inFlightActions: [], materialSnapshot: first.snapshot,
+    });
+    const retry = first.machine.checkpoint(begun.record.revision, {
+      ...first.input,
+      sourceAckAt: begun.record.checkpoint_request_at!,
+      idleMarkerAt: begun.record.checkpoint_request_at!,
+      sharedWriters: begun.record.shared_writers,
+      inFlightActions: begun.record.in_flight_actions,
+    });
+    expect(retry.checkpoint_path).not.toBe(firstPath);
+    expect(existsSync(firstPath)).toBe(true);
+    expect(existsSync(retry.checkpoint_path!)).toBe(true);
   });
 
   it('18 requires Nika restore verification then independent Sam release', () => {

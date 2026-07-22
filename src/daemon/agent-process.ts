@@ -1094,6 +1094,22 @@ export class AgentProcess {
       sessionId = String(context.session_id ?? sessionId);
       turnId = String(context.turn_id ?? context.last_completed_turn_id ?? turnId);
     } catch { /* validation will reject an unbound checkpoint */ }
+    // context_status is a utilization snapshot and current deployed schemas do
+    // not guarantee a turn id. The completed-turn token ledger is written only
+    // after a real Codex turn and is therefore the continuity authority.
+    try {
+      const rows = readFileSync(join(this.env.ctxRoot, 'logs', this.name, 'codex-tokens.jsonl'), 'utf8')
+        .split('\n').filter(Boolean);
+      for (let i = rows.length - 1; i >= 0; i--) {
+        const row = JSON.parse(rows[i]) as { session_id?: unknown; turn_id?: unknown };
+        if (String(row.session_id ?? '') !== sessionId || typeof row.turn_id !== 'string' || !row.turn_id) continue;
+        turnId = row.turn_id;
+        break;
+      }
+    } catch { /* validation below rejects unknown continuity */ }
+    if (sessionId === 'unknown-session' || turnId === 'unknown-turn') {
+      throw new Error('provider transition requires a real source session and last completed turn');
+    }
     return { sessionId, turnId };
   }
 
