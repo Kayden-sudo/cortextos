@@ -11,7 +11,7 @@ import { ensureDir } from '../utils/atomic.js';
 import { writeCortextosEnv } from '../utils/env.js';
 import { getOverdueReminders } from '../bus/reminders.js';
 import { resolvePaths } from '../utils/paths.js';
-import { ProviderTransitionCheckpoint } from './provider-transition.js';
+import { ProviderTransitionCheckpoint, type QuiescenceInput, type ProviderTransitionRecord } from './provider-transition.js';
 
 type LogFn = (msg: string) => void;
 
@@ -710,6 +710,23 @@ export class AgentProcess {
     });
     if (!transition) return;
     this.log(`CAP_RECOVERY_DEFERRED: provider transition ${transition.transition_id} requested; Codex remains live until checkpoint, one-shot approvals, target restore, Nika verification, and independent Sam release.`);
+  }
+
+  /** Coordinator-only checkpoint edge: rechecks source idle, atomically freezes dequeue, then injects once. */
+  beginProviderTransitionCheckpoint(expectedRevision: number, input: QuiescenceInput): ProviderTransitionRecord {
+    if (this.activeRuntime !== 'codex-app-server' || !(this.pty as CodexAppServerPTY | null)?.isIdle()) {
+      throw new Error('provider transition source is not idle');
+    }
+    const begun = this.providerTransition().beginCheckpoint(expectedRevision, { ...input, idle: true });
+    // Deliberately bypass injectMessageDetailed(): the record is already frozen, and this is the sole protocol
+    // instruction allowed across that freeze. CAS + checkpoint_request_count make it exactly once.
+    injectMessage((data) => this.pty?.write(data), begun.instruction);
+    return begun.record;
+  }
+
+  /** Timeout is state-only: unfreeze/defer and retain the healthy Codex PTY. */
+  timeoutProviderTransitionCheckpoint(expectedRevision: number, now?: string): ProviderTransitionRecord {
+    return this.providerTransition().timeoutCheckpoint(expectedRevision, now);
   }
 
   private handleExit(exitCode: number): void {

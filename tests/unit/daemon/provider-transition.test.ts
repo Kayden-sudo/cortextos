@@ -35,8 +35,13 @@ function setup() {
     lastCompletedAt: '2026-07-22T17:00:01.000Z', idleMarkerAt: '2026-07-22T17:00:02.000Z',
     sharedWriters: [{ agent: 'nika-platform-engineer', worktree: '/repo', state: 'quiescent', head: 'abc' }],
     inFlightActions: [], materialSnapshot: snapshot,
+    sourceAckAt: '2026-07-22T17:00:03.000Z',
   };
-  return { root, workspace, machine, requested, input, snapshot };
+  const begun = machine.beginCheckpoint(requested.revision, {
+    idle: true, sharedWriters: input.sharedWriters, inFlightActions: input.inFlightActions,
+    materialSnapshot: snapshot, now: '2026-07-22T17:00:02.500Z',
+  });
+  return { root, workspace, machine, requested: begun.record, intent: requested, input, snapshot, instruction: begun.instruction };
 }
 
 function checkpointed() {
@@ -52,17 +57,42 @@ function approved() {
 }
 
 describe('provider-transition protocol tests 1-22', () => {
+  it('orders intent, quiescence, atomic freeze, exactly-one request, then bounded timeout unfreeze', () => {
+    const root = mkdtempSync(join(tmpdir(), 'provider-transition-')); roots.push(root);
+    const machine = new ProviderTransitionCheckpoint(root, 'nika', join(root, 'workspace'));
+    const intent = machine.request({ authoritativeProbe: true, fromRuntime: 'codex-app-server', toRuntime: 'claude-code',
+      sourceSessionId: 's', sourceLastCompletedTurnId: 't', now: '2026-07-22T17:00:00Z' })!;
+    expect(intent.injection_frozen).toBe(false);
+    const snapshot: MaterialSnapshot = { inbox_cursor: 'i', outbox_cursor: 'o', cron_cursor: 'c',
+      filesystem_fingerprint: 'f', task_fingerprint: 't', gate_fingerprint: 'g', worker_fingerprint: 'w',
+      pending_inbox_ids: [], pending_outbox_ids: [], pending_cron_ids: [] };
+    expect(() => machine.beginCheckpoint(intent.revision, { idle: true, sharedWriters: [
+      { agent: 'writer', worktree: '/repo', state: 'active' }], inFlightActions: [], materialSnapshot: snapshot })).toThrow('writer writer is active');
+    expect(machine.read()?.injection_frozen).toBe(false);
+    const begun = machine.beginCheckpoint(intent.revision, { idle: true, sharedWriters: [
+      { agent: 'writer', worktree: '/repo', state: 'clean_paused' }], inFlightActions: [], materialSnapshot: snapshot,
+      now: '2026-07-22T17:00:01Z' });
+    expect(begun.record.injection_frozen).toBe(true);
+    expect(begun.record.checkpoint_request_count).toBe(1);
+    expect(begun.instruction).toContain(intent.transition_id);
+    expect(() => machine.beginCheckpoint(begun.record.revision, { idle: true, sharedWriters: [], inFlightActions: [], materialSnapshot: snapshot })).toThrow('non-replayable');
+    expect(() => machine.timeoutCheckpoint(begun.record.revision, '2026-07-22T17:05:01Z')).toThrow('has not elapsed');
+    const timedOut = machine.timeoutCheckpoint(begun.record.revision, '2026-07-22T17:05:02Z');
+    expect(timedOut.injection_frozen).toBe(false);
+    expect(timedOut.phase).toBe('requested');
+  });
   it('1 active-turn protection rejects checkpoint while source is not idle', () => {
     const x = setup();
     expect(() => x.machine.checkpoint(x.requested.revision, { ...x.input, idle: false })).toThrow('not idle');
     expect(x.machine.read()?.phase).toBe('requested');
   });
 
-  it('2 timeout deferral keeps transition requested and does not imply lifecycle action', () => {
+  it('2 timeout deferral unfreezes dequeue and keeps Codex transition requested', () => {
     const x = setup();
-    const deferred = x.machine.defer(x.requested.revision, 'source ACK timeout');
+    const deferred = x.machine.timeoutCheckpoint(x.requested.revision, '2026-07-22T17:05:03.000Z');
     expect(deferred.phase).toBe('requested');
     expect(deferred.defer_reason).toContain('timeout');
+    expect(deferred.injection_frozen).toBe(false);
   });
 
   it('3 validates session, turn, mtime, non-empty bytes and hash', () => {
@@ -127,7 +157,7 @@ describe('provider-transition protocol tests 1-22', () => {
     const x = setup();
     const repeated = x.machine.request({ authoritativeProbe: true, fromRuntime: 'codex-app-server', toRuntime: 'claude-code', sourceSessionId: 'other', sourceLastCompletedTurnId: 'other' });
     expect(repeated?.transition_id).toBe(x.requested.transition_id);
-    expect(repeated?.revision).toBe(1);
+    expect(repeated?.revision).toBe(x.requested.revision);
   });
 
   it('12 refuses stored utilization or any non-authoritative recovery signal', () => {
@@ -229,7 +259,10 @@ describe('23 gold Nika acceptance suite', () => {
       ],
     };
     expect(() => x.machine.checkpoint(x.requested.revision, { ...gold, inFlightActions: [{ action_id: 'tool', idempotency_key: 'tool-1', kind: 'tool', target: 'repo', phase: 'recorded', child_pid: 99 }] })).toThrow('not durably complete');
-    const checkpoint = x.machine.checkpoint(x.requested.revision, gold);
+    const reset = x.machine.invalidate(x.requested.revision, 'gold fixture writer set');
+    const begun = x.machine.beginCheckpoint(reset.revision, { idle: true, sharedWriters: gold.sharedWriters,
+      inFlightActions: gold.inFlightActions, materialSnapshot: gold.materialSnapshot, now: '2026-07-22T17:00:02.500Z' });
+    const checkpoint = x.machine.checkpoint(begun.record.revision, gold);
     expect(readFileSync(checkpoint.checkpoint_path!, 'utf8')).toMatch(/APPROVE WAVE 1 abc \(PENDING\)[\s\S]*failed_message_replay: HOLD/);
     const approval = x.machine.approve(checkpoint.revision, 'nika', checkpoint.checkpoint_sha256!);
     const started = x.machine.targetStarted(approval.revision, approval.checkpoint_sha256!, 'claude-prior-history');

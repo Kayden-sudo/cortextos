@@ -89,6 +89,9 @@ export interface ProviderTransitionRecord {
   failure_reason: string | null;
   defer_reason: string | null;
   injection_frozen: boolean;
+  checkpoint_request_at: string | null;
+  checkpoint_deadline_at: string | null;
+  checkpoint_request_count: number;
   material_snapshot: MaterialSnapshot | null;
   shared_writers: SharedWriter[];
   in_flight_actions: InFlightAction[];
@@ -105,6 +108,15 @@ export interface CheckpointInput {
   sharedWriters: SharedWriter[];
   inFlightActions: InFlightAction[];
   materialSnapshot: MaterialSnapshot;
+  sourceAckAt?: string;
+}
+
+export interface QuiescenceInput {
+  idle: boolean;
+  sharedWriters: SharedWriter[];
+  inFlightActions: InFlightAction[];
+  materialSnapshot: MaterialSnapshot;
+  now?: string;
 }
 
 const receiptOrder: TransitionReceipt['kind'][] = [
@@ -179,7 +191,10 @@ export class ProviderTransitionCheckpoint {
       invalidation_reason: null,
       failure_reason: null,
       defer_reason: null,
-      injection_frozen: true,
+      injection_frozen: false,
+      checkpoint_request_at: null,
+      checkpoint_deadline_at: null,
+      checkpoint_request_count: 0,
       material_snapshot: null,
       shared_writers: [],
       in_flight_actions: [],
@@ -189,9 +204,41 @@ export class ProviderTransitionCheckpoint {
     return record;
   }
 
+  beginCheckpoint(expectedRevision: number, input: QuiescenceInput): { record: ProviderTransitionRecord; instruction: string } {
+    const record = this.expect('requested', expectedRevision);
+    if (record.injection_frozen || record.checkpoint_request_count !== 0) throw new Error('checkpoint request is non-replayable');
+    this.assertQuiescence(input.idle, input.sharedWriters, input.inFlightActions);
+    const now = input.now ?? new Date().toISOString();
+    const next = this.advance(record, 'requested', {
+      injection_frozen: true,
+      checkpoint_request_at: now,
+      checkpoint_deadline_at: new Date(Date.parse(now) + 5 * 60_000).toISOString(),
+      checkpoint_request_count: 1,
+      material_snapshot: input.materialSnapshot,
+      shared_writers: input.sharedWriters,
+      in_flight_actions: input.inFlightActions,
+      defer_reason: null,
+    });
+    this.atomicRecord(next);
+    return {
+      record: next,
+      instruction: `PROVIDER TRANSITION CHECKPOINT ${next.transition_id}: finish no further work; atomically write the bound checkpoint and emit READY_FOR_PROVIDER_RETURN before ${next.checkpoint_deadline_at}.`,
+    };
+  }
+
   checkpoint(expectedRevision: number, input: CheckpointInput): ProviderTransitionRecord {
     const record = this.expect('requested', expectedRevision);
-    this.assertQuiescent(record, input);
+    if (!record.injection_frozen || record.checkpoint_request_count !== 1 || !record.checkpoint_deadline_at) {
+      throw new Error('checkpoint request was not issued after freeze');
+    }
+    this.assertQuiescence(input.idle, input.sharedWriters, input.inFlightActions);
+    if (!record.material_snapshot || stableSnapshot(record.material_snapshot) !== stableSnapshot(input.materialSnapshot)
+      || JSON.stringify(record.shared_writers) !== JSON.stringify(input.sharedWriters)
+      || JSON.stringify(record.in_flight_actions) !== JSON.stringify(input.inFlightActions)) {
+      throw new Error('checkpoint state changed after dequeue freeze');
+    }
+    const ackAt = input.sourceAckAt ?? new Date().toISOString();
+    if (Date.parse(ackAt) > Date.parse(record.checkpoint_deadline_at)) throw new Error('source checkpoint acknowledgement timed out');
     if (input.sourceSessionId !== record.source_session_id) throw new Error('source session mismatch');
     if (input.sourceLastCompletedTurnId !== record.source_last_completed_turn_id) throw new Error('source turn mismatch');
     if (Date.parse(input.lastCompletedAt) < Date.parse(record.requested_at)) throw new Error('completed turn predates request');
@@ -232,12 +279,30 @@ export class ProviderTransitionCheckpoint {
       checkpoint_path: finalPath,
       checkpoint_sha256: digest,
       checkpoint_sidecar_path: sidecar,
-      source_ack_at: new Date().toISOString(),
+      source_ack_at: ackAt,
       material_snapshot: input.materialSnapshot,
       shared_writers: input.sharedWriters,
       in_flight_actions: input.inFlightActions,
     });
     next.receipts = [this.receipt(next, 'READY_FOR_PROVIDER_RETURN', this.agent)];
+    this.atomicRecord(next);
+    return next;
+  }
+
+  timeoutCheckpoint(expectedRevision: number, now = new Date().toISOString()): ProviderTransitionRecord {
+    const record = this.expect('requested', expectedRevision);
+    if (!record.injection_frozen || !record.checkpoint_deadline_at) throw new Error('no checkpoint request is awaiting acknowledgement');
+    if (Date.parse(now) <= Date.parse(record.checkpoint_deadline_at)) throw new Error('checkpoint deadline has not elapsed');
+    const next = this.advance(record, 'requested', {
+      injection_frozen: false,
+      checkpoint_request_at: null,
+      checkpoint_deadline_at: null,
+      checkpoint_request_count: 0,
+      material_snapshot: null,
+      shared_writers: [],
+      in_flight_actions: [],
+      defer_reason: 'source checkpoint acknowledgement timeout; Codex retained',
+    });
     this.atomicRecord(next);
     return next;
   }
@@ -325,7 +390,10 @@ export class ProviderTransitionCheckpoint {
       invalidated_at: now,
       invalidation_reason: reason,
       failure_reason: null,
-      injection_frozen: true,
+      injection_frozen: false,
+      checkpoint_request_at: null,
+      checkpoint_deadline_at: null,
+      checkpoint_request_count: 0,
       material_snapshot: null,
       receipts: [],
     };
@@ -381,13 +449,12 @@ export class ProviderTransitionCheckpoint {
     if (!body.includes(record.transition_id) || !body.includes(record.source_session_id)) throw new Error('checkpoint binding mismatch');
   }
 
-  private assertQuiescent(record: ProviderTransitionRecord, input: CheckpointInput): void {
-    if (!input.idle) throw new Error('source is not idle');
-    const activeWriter = input.sharedWriters.find(w => w.state === 'active');
+  private assertQuiescence(idle: boolean, sharedWriters: SharedWriter[], inFlightActions: InFlightAction[]): void {
+    if (!idle) throw new Error('source is not idle');
+    const activeWriter = sharedWriters.find(w => w.state === 'active');
     if (activeWriter) throw new Error(`shared writer ${activeWriter.agent} is active`);
-    const unsafe = input.inFlightActions.find(a => a.phase !== 'recorded' || a.child_pid !== undefined);
+    const unsafe = inFlightActions.find(a => a.phase !== 'recorded' || a.child_pid !== undefined);
     if (unsafe) throw new Error(`in-flight action ${unsafe.action_id} is not durably complete`);
-    if (!record.injection_frozen) throw new Error('injection dequeue must be frozen');
   }
 
   private expect(phase: TransitionPhase, revision: number): ProviderTransitionRecord {
