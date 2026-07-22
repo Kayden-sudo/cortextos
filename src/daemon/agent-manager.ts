@@ -21,6 +21,7 @@ import { collectTelegramCommands, registerTelegramCommands } from '../bus/metric
 import { stripControlChars } from '../utils/validate.js';
 import { processMediaMessage } from '../telegram/media.js';
 import { stripBom } from '../utils/strip-bom.js';
+import type { CheckpointInput, MaterialSnapshot, QuiescenceInput, ProviderTransitionRecord } from './provider-transition.js';
 
 type LogFn = (msg: string) => void;
 
@@ -467,6 +468,9 @@ export class AgentManager {
    * Claude turn, far shorter than an indefinite wedge. Tune via CAP_PARK_STALE_MS.
    */
   private async runCapScan(): Promise<void> {
+    // Automatic post-freeze invalidation. Every cap scan checks the exact watched inbox/outbox/cron/task/gate/
+    // workspace paths captured in the approved material snapshot; drift CAS-invalidates and unfreezes.
+    for (const [, entry] of this.agents) entry.process.pollProviderTransitionMaterialWatch();
     const mode = this.readCapMode();
     const STALE_MS = Number(process.env.CAP_PARK_STALE_MS || 5 * 60 * 1000);
 
@@ -1439,6 +1443,29 @@ export class AgentManager {
       return { ok: false, code: 'NOT_FOUND', message: `agent "${agentName}" not in registry` };
     }
     return entry.process.injectMessageDetailed(text);
+  }
+
+  /** Privileged provider-transition control plane. Ordinary injection cannot invoke these receipt edges. */
+  async controlProviderTransition(agentName: string, action: string, data: Record<string, unknown>): Promise<ProviderTransitionRecord> {
+    const entry = this.agents.get(agentName);
+    if (!entry) throw new Error(`agent "${agentName}" not in registry`);
+    const revision = Number(data.revision);
+    if (!Number.isInteger(revision) || revision < 1) throw new Error('valid transition revision required');
+    switch (action) {
+      case 'begin': return entry.process.beginProviderTransitionCheckpoint(revision, data.input as unknown as QuiescenceInput);
+      case 'checkpoint': return entry.process.checkpointProviderTransition(revision, data.input as unknown as CheckpointInput);
+      case 'approve': return entry.process.approveProviderTransition(revision, String(data.actor), String(data.hash));
+      case 'cutover': return entry.process.cutoverProviderTransition(revision, String(data.hash));
+      case 'target-ready': return entry.process.targetReadyProviderTransition(revision, String(data.target_session_id), String(data.runtime), String(data.hash));
+      case 'restore-verified': return entry.process.restoreVerifiedProviderTransition(revision, String(data.actor), String(data.hash));
+      case 'reconcile-queues': return entry.process.reconcileProviderTransitionQueues(revision, String(data.actor), data.snapshot as unknown as MaterialSnapshot);
+      case 'release': return entry.process.releaseProviderTransition(revision, String(data.actor), String(data.hash));
+      case 'timeout': return entry.process.timeoutProviderTransitionCheckpoint(revision, data.now == null ? undefined : String(data.now));
+      case 'material-check':
+        entry.process.validateProviderTransitionMaterial(revision, data.snapshot as unknown as MaterialSnapshot);
+        return entry.process.readProviderTransition()!;
+      default: throw new Error(`unsupported provider transition action: ${action}`);
+    }
   }
 
   /**

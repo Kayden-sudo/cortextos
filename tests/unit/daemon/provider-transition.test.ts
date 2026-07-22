@@ -81,6 +81,27 @@ describe('provider-transition protocol tests 1-22', () => {
     expect(timedOut.injection_frozen).toBe(false);
     expect(timedOut.phase).toBe('requested');
   });
+
+  it('automatically invalidates and unfreezes when a watched material path changes after hash freeze', () => {
+    const root = mkdtempSync(join(tmpdir(), 'provider-transition-')); roots.push(root);
+    const workspace = join(root, 'workspace');
+    const watched = join(root, 'durable-inbox.json');
+    writeFileSync(watched, 'cursor-1');
+    const machine = new ProviderTransitionCheckpoint(root, 'nika', workspace);
+    const intent = machine.request({ authoritativeProbe: true, fromRuntime: 'codex-app-server', toRuntime: 'claude-code',
+      sourceSessionId: 's', sourceLastCompletedTurnId: 't' })!;
+    const snapshot: MaterialSnapshot = { inbox_cursor: 'i', outbox_cursor: 'o', cron_cursor: 'c',
+      filesystem_fingerprint: 'f', task_fingerprint: 't', gate_fingerprint: 'g', worker_fingerprint: 'w',
+      pending_inbox_ids: [], pending_outbox_ids: [], pending_cron_ids: [],
+      watched_paths: [{ path: watched, sha256: ProviderTransitionCheckpoint.fingerprintPath(watched) }] };
+    const begun = machine.beginCheckpoint(intent.revision, { idle: true, sharedWriters: [], inFlightActions: [], materialSnapshot: snapshot });
+    writeFileSync(watched, 'cursor-2');
+    const invalidated = machine.pollMaterialWatch()!;
+    expect(invalidated.revision).toBe(begun.record.revision + 1);
+    expect(invalidated.invalidated_at).not.toBeNull();
+    expect(invalidated.invalidation_reason).toContain('watched path changed');
+    expect(invalidated.injection_frozen).toBe(false);
+  });
   it('1 active-turn protection rejects checkpoint while source is not idle', () => {
     const x = setup();
     expect(() => x.machine.checkpoint(x.requested.revision, { ...x.input, idle: false })).toThrow('not idle');
@@ -134,7 +155,7 @@ describe('provider-transition protocol tests 1-22', () => {
   it('8 keeps injections frozen through target ACK', () => {
     const x = approved();
     const started = x.machine.targetStarted(x.approval.revision, x.approval.checkpoint_sha256!, 'claude-1');
-    const ready = x.machine.targetReady(started.revision, 'claude', started.checkpoint_sha256!);
+    const ready = x.machine.targetReady(started.revision, 'claude-1', 'claude-code', started.checkpoint_sha256!);
     expect(ready.phase).toBe('target_ready');
     expect(ready.injection_frozen).toBe(true);
   });
@@ -201,7 +222,8 @@ describe('provider-transition protocol tests 1-22', () => {
   it('18 requires Nika restore verification then independent Sam release', () => {
     const x = approved();
     const started = x.machine.targetStarted(x.approval.revision, x.approval.checkpoint_sha256!, 'claude-1');
-    const ready = x.machine.targetReady(started.revision, 'claude', started.checkpoint_sha256!);
+    expect(() => x.machine.targetReady(started.revision, 'wrong-session', 'claude-code', started.checkpoint_sha256!)).toThrow('identity/runtime mismatch');
+    const ready = x.machine.targetReady(started.revision, 'claude-1', 'claude-code', started.checkpoint_sha256!);
     expect(() => x.machine.release(ready.revision, 'sam', ready.checkpoint_sha256!)).toThrow('CAS mismatch');
     const verified = x.machine.restoreVerified(ready.revision, 'nika', ready.checkpoint_sha256!);
     expect(verified.phase).toBe('restore_verified');
@@ -229,7 +251,7 @@ describe('provider-transition protocol tests 1-22', () => {
   it('21 enforces all five one-shot receipts in exact order', () => {
     const x = approved();
     const started = x.machine.targetStarted(x.approval.revision, x.approval.checkpoint_sha256!, 'claude-1');
-    const ready = x.machine.targetReady(started.revision, 'claude', started.checkpoint_sha256!);
+    const ready = x.machine.targetReady(started.revision, 'claude-1', 'claude-code', started.checkpoint_sha256!);
     expect(ready.phase).toBe('target_ready');
     const verified = x.machine.restoreVerified(ready.revision, 'nika', ready.checkpoint_sha256!);
     expect(verified.phase).toBe('restore_verified');
@@ -266,7 +288,7 @@ describe('23 gold Nika acceptance suite', () => {
     expect(readFileSync(checkpoint.checkpoint_path!, 'utf8')).toMatch(/APPROVE WAVE 1 abc \(PENDING\)[\s\S]*failed_message_replay: HOLD/);
     const approval = x.machine.approve(checkpoint.revision, 'nika', checkpoint.checkpoint_sha256!);
     const started = x.machine.targetStarted(approval.revision, approval.checkpoint_sha256!, 'claude-prior-history');
-    const ready = x.machine.targetReady(started.revision, 'claude', started.checkpoint_sha256!);
+    const ready = x.machine.targetReady(started.revision, 'claude-prior-history', 'claude-code', started.checkpoint_sha256!);
     expect(ready.injection_frozen).toBe(true);
     const verified = x.machine.restoreVerified(ready.revision, 'nika', ready.checkpoint_sha256!);
     expect(verified.injection_frozen).toBe(true);

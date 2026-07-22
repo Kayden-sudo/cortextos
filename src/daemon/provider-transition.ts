@@ -4,6 +4,7 @@ import {
   existsSync,
   fsyncSync,
   lstatSync,
+  readdirSync,
   openSync,
   readFileSync,
   realpathSync,
@@ -60,6 +61,7 @@ export interface MaterialSnapshot {
   pending_inbox_ids: string[];
   pending_outbox_ids: string[];
   pending_cron_ids: string[];
+  watched_paths?: Array<{ path: string; sha256: string }>;
 }
 
 export interface ProviderTransitionRecord {
@@ -135,6 +137,19 @@ function stableSnapshot(value: MaterialSnapshot): string {
   return sha256(JSON.stringify(value));
 }
 
+function pathFingerprint(path: string): string {
+  const hash = createHash('sha256');
+  const visit = (entry: string): void => {
+    const stat = lstatSync(entry);
+    hash.update(`${entry}\0${stat.mode}\0${stat.size}\0${stat.mtimeMs}\0`);
+    if (stat.isDirectory()) {
+      for (const child of readdirSync(entry).sort()) visit(join(entry, child));
+    } else if (stat.isFile()) hash.update(readFileSync(entry));
+  };
+  visit(path);
+  return hash.digest('hex');
+}
+
 /** Durable, fail-closed state machine. It performs no lifecycle action itself. */
 export class ProviderTransitionCheckpoint {
   readonly stateDir: string;
@@ -208,6 +223,9 @@ export class ProviderTransitionCheckpoint {
     const record = this.expect('requested', expectedRevision);
     if (record.injection_frozen || record.checkpoint_request_count !== 0) throw new Error('checkpoint request is non-replayable');
     this.assertQuiescence(input.idle, input.sharedWriters, input.inFlightActions);
+    for (const watched of input.materialSnapshot.watched_paths ?? []) {
+      if (pathFingerprint(watched.path) !== watched.sha256) throw new Error(`material watch fingerprint mismatch: ${watched.path}`);
+    }
     const now = input.now ?? new Date().toISOString();
     const next = this.advance(record, 'requested', {
       injection_frozen: true,
@@ -326,10 +344,13 @@ export class ProviderTransitionCheckpoint {
     return next;
   }
 
-  targetReady(expectedRevision: number, actor: string, hash: string): ProviderTransitionRecord {
+  targetReady(expectedRevision: number, actorSessionId: string, runtime: string, hash: string): ProviderTransitionRecord {
     const record = this.expect('target_started', expectedRevision);
     this.assertHash(record, hash);
-    return this.addReceipt(record, 'RESTORE_READY', actor, { target_ack_at: new Date().toISOString() }, 'target_ready');
+    if (!record.target_session_id || actorSessionId !== record.target_session_id || runtime !== record.to_runtime) {
+      throw new Error('target identity/runtime mismatch');
+    }
+    return this.addReceipt(record, 'RESTORE_READY', actorSessionId, { target_ack_at: new Date().toISOString() }, 'target_ready');
   }
 
   restoreVerified(expectedRevision: number, actor: string, hash: string): ProviderTransitionRecord {
@@ -424,12 +445,26 @@ export class ProviderTransitionCheckpoint {
     }
   }
 
+  pollMaterialWatch(): ProviderTransitionRecord | null {
+    const record = this.read();
+    if (!record?.injection_frozen || !record.material_snapshot) return record;
+    for (const watched of record.material_snapshot.watched_paths ?? []) {
+      let current = '';
+      try { current = pathFingerprint(watched.path); } catch { current = 'missing'; }
+      if (current !== watched.sha256) return this.invalidate(record.revision, `material watched path changed: ${watched.path}`);
+    }
+    return record;
+  }
+
+  static fingerprintPath(path: string): string { return pathFingerprint(path); }
+
   promptBlock(): string {
     const record = this.read();
     if (!record || !record.checkpoint_path || !record.checkpoint_sha256) return '';
     if (!['source_checkpointed', 'target_started', 'target_ready', 'restore_verified'].includes(record.phase)) return '';
     this.validateCheckpoint(record);
-    return ` PROVIDER TRANSITION: read ${record.checkpoint_path} first (SHA-256 ${record.checkpoint_sha256}); resume its exact open request and next action; then re-read bootstrap/memory/inbox. Do not process ordinary injections or advance any product gate until Nika RESTORE_VERIFIED and Sam PROVIDER_RESTORE_RELEASED.`;
+    const targetIdentity = record.target_session_id ? ` Target receipt identity: ${record.target_session_id}; runtime: ${record.to_runtime}.` : '';
+    return ` PROVIDER TRANSITION: read ${record.checkpoint_path} first (SHA-256 ${record.checkpoint_sha256}); resume its exact open request and next action; then re-read bootstrap/memory/inbox.${targetIdentity} Do not process ordinary injections or advance any product gate until Nika RESTORE_VERIFIED and Sam PROVIDER_RESTORE_RELEASED.`;
   }
 
   validateCheckpoint(record = this.read()): void {

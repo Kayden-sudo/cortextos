@@ -657,7 +657,8 @@ export type IPCCommandType =
   | 'add-cron'
   | 'update-cron'
   | 'remove-cron'
-  | 'fleet-health';
+  | 'fleet-health'
+  | 'provider-transition-control';
 
 // ---------------------------------------------------------------------------
 // Execution log pagination response — Subtask 4.3

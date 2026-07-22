@@ -737,6 +737,20 @@ export class IPCServer {
           break;
         }
 
+        case 'provider-transition-control': {
+          const action = request.data?.action as string | undefined;
+          if (!request.agent || !action) {
+            response = { success: false, error: 'provider-transition-control requires agent and data.action', code: 'INVALID_INPUT' };
+          } else if (request.source !== 'cortextos bus provider-transition-control') {
+            response = { success: false, error: 'provider-transition-control requires the privileged bus command' };
+          } else {
+            this.agentManager.controlProviderTransition(request.agent, action, request.data ?? {})
+              .catch(err => console.error(`[ipc] provider-transition-control failed:`, err));
+            response = { success: true, data: `Provider transition ${action} accepted for ${request.agent}` };
+          }
+          break;
+        }
+
         case 'reload-crons': {
           const agentToReload = request.agent;
           if (!agentToReload) {

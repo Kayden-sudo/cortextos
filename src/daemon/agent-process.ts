@@ -1,6 +1,7 @@
 import { appendFileSync, existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'fs';
 import { join, sep } from 'path';
 import { homedir } from 'os';
+import { randomUUID } from 'crypto';
 import type { AgentConfig, AgentStatus, CtxEnv } from '../types/index.js';
 import { AgentPTY } from '../pty/agent-pty.js';
 import { CodexAppServerPTY } from '../pty/codex-app-server-pty.js';
@@ -11,7 +12,7 @@ import { ensureDir } from '../utils/atomic.js';
 import { writeCortextosEnv } from '../utils/env.js';
 import { getOverdueReminders } from '../bus/reminders.js';
 import { resolvePaths } from '../utils/paths.js';
-import { ProviderTransitionCheckpoint, type QuiescenceInput, type ProviderTransitionRecord } from './provider-transition.js';
+import { ProviderTransitionCheckpoint, type CheckpointInput, type MaterialSnapshot, type QuiescenceInput, type ProviderTransitionRecord } from './provider-transition.js';
 
 type LogFn = (msg: string) => void;
 
@@ -28,6 +29,7 @@ export class AgentProcess {
   private activeRuntime: NonNullable<AgentConfig['runtime']>;
   private activeModel: string | undefined;
   private capFallbackActive: boolean = false;
+  private providerRollbackToCodex: boolean = false;
   private pty: AgentPTY | CodexAppServerPTY | null = null;
   private sessionTimer: ReturnType<typeof setTimeout> | null = null;
   private crashCount: number = 0;
@@ -489,6 +491,9 @@ export class AgentProcess {
     isCapFallback: boolean;
   } {
     const primaryRuntime = this.config.runtime || 'claude-code';
+    if (primaryRuntime === 'claude-code' && this.providerRollbackToCodex) {
+      return { runtime: 'codex-app-server', config: { ...this.config, runtime: 'codex-app-server', model: 'codex-default' }, isCapFallback: true };
+    }
     if (primaryRuntime === 'claude-code' && this.isCapModeBothCapped()) {
       return {
         runtime: 'codex-app-server',
@@ -727,6 +732,64 @@ export class AgentProcess {
   /** Timeout is state-only: unfreeze/defer and retain the healthy Codex PTY. */
   timeoutProviderTransitionCheckpoint(expectedRevision: number, now?: string): ProviderTransitionRecord {
     return this.providerTransition().timeoutCheckpoint(expectedRevision, now);
+  }
+
+  checkpointProviderTransition(expectedRevision: number, input: CheckpointInput): ProviderTransitionRecord {
+    return this.providerTransition().checkpoint(expectedRevision, input);
+  }
+
+  approveProviderTransition(expectedRevision: number, actor: string, hash: string): ProviderTransitionRecord {
+    return this.providerTransition().approve(expectedRevision, actor, hash);
+  }
+
+  async cutoverProviderTransition(expectedRevision: number, hash: string): Promise<ProviderTransitionRecord> {
+    const machine = this.providerTransition();
+    const targetSessionId = `provider-target-${randomUUID()}`;
+    const starting = machine.targetStarted(expectedRevision, hash, targetSessionId);
+    await this.stop();
+    this.status = 'stopped';
+    this.providerRollbackToCodex = false;
+    await this.start();
+    const startedStatus = this.getStatus().status;
+    if (startedStatus !== 'running' || this.activeRuntime !== starting.to_runtime) {
+      const failed = machine.failTarget(starting.revision, `target start failed (${startedStatus}/${this.activeRuntime})`);
+      if (this.pty) await this.stop();
+      this.status = 'stopped';
+      this.providerRollbackToCodex = true;
+      await this.start();
+      return failed;
+    }
+    return starting;
+  }
+
+  targetReadyProviderTransition(expectedRevision: number, targetSessionId: string, runtime: string, hash: string): ProviderTransitionRecord {
+    return this.providerTransition().targetReady(expectedRevision, targetSessionId, runtime, hash);
+  }
+
+  restoreVerifiedProviderTransition(expectedRevision: number, actor: string, hash: string): ProviderTransitionRecord {
+    return this.providerTransition().restoreVerified(expectedRevision, actor, hash);
+  }
+
+  reconcileProviderTransitionQueues(expectedRevision: number, actor: string, snapshot: MaterialSnapshot): ProviderTransitionRecord {
+    return this.providerTransition().reconcileDurableQueues(expectedRevision, actor, snapshot);
+  }
+
+  releaseProviderTransition(expectedRevision: number, actor: string, hash: string): ProviderTransitionRecord {
+    const released = this.providerTransition().release(expectedRevision, actor, hash);
+    this.providerRollbackToCodex = false;
+    return released;
+  }
+
+  validateProviderTransitionMaterial(expectedRevision: number, snapshot: MaterialSnapshot): void {
+    this.providerTransition().assertMaterialState(expectedRevision, snapshot);
+  }
+
+  readProviderTransition(): ProviderTransitionRecord | null {
+    return this.providerTransition().read();
+  }
+
+  pollProviderTransitionMaterialWatch(): ProviderTransitionRecord | null {
+    return this.providerTransition().pollMaterialWatch();
   }
 
   private handleExit(exitCode: number): void {

@@ -702,13 +702,15 @@ busCommand
   .description('Create a new experiment proposal')
   .argument('<metric>', 'Metric to measure')
   .argument('<hypothesis>', 'Hypothesis to test')
+  .option('--cycle <name>', 'Experiment cycle name')
   .option('--surface <path>', 'Surface file path')
   .option('--direction <dir>', 'Direction: higher or lower', 'higher')
   .option('--window <dur>', 'Measurement window', '24h')
-  .action(async (metric: string, hypothesis: string, opts: { surface?: string; direction?: string; window?: string }) => {
+  .action(async (metric: string, hypothesis: string, opts: { cycle?: string; surface?: string; direction?: string; window?: string }) => {
     const env = resolveEnv();
     const agentDir = env.agentDir || process.cwd();
     const id = createExperiment(agentDir, env.agentName, metric, hypothesis, {
+      cycle: opts.cycle,
       surface: opts.surface,
       direction: opts.direction as 'higher' | 'lower',
       window: opts.window,
@@ -2133,6 +2135,24 @@ busCommand
     const env = resolveEnv();
     await signalCronReload(agent, env.instanceId);
     console.log(`Updated cron '${name}' for ${agent}`);
+  });
+
+busCommand
+  .command('provider-transition-control')
+  .description('Privileged CAS control for an approval-gated provider transition')
+  .argument('<agent>', 'Agent name')
+  .argument('<action>', 'begin|checkpoint|approve|cutover|target-ready|restore-verified|reconcile-queues|release|timeout|material-check')
+  .requiredOption('--data <json>', 'Action payload JSON containing revision and bound receipt/input fields')
+  .action(async (agent: string, action: string, opts: { data: string }) => {
+    validateAgentName(agent);
+    let data: Record<string, unknown>;
+    try { data = JSON.parse(opts.data); } catch { throw new Error('--data must be valid JSON'); }
+    const env = resolveEnv();
+    const ipc = new IPCClient(env.instanceId);
+    const resp = await ipc.send({ type: 'provider-transition-control', agent,
+      data: { ...data, action }, source: 'cortextos bus provider-transition-control' });
+    if (!resp.success) throw new Error(resp.error || 'provider transition control failed');
+    console.log(String(resp.data));
   });
 
 busCommand
