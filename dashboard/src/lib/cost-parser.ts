@@ -210,6 +210,10 @@ interface CodexTokenEntry {
  */
 function parseCodexJsonlFile(filePath: string, agent: string, org: string): CostEntry[] {
   const entries: CostEntry[] = [];
+  // Legacy Codex writers appended every incremental tokenUsage snapshot. Collapse those rows by the provider's
+  // stable turn identity and price only the final (last-written) snapshot. New writers already emit once at
+  // turn/completed, but parser-side dedup keeps historical logs and mixed-version rollouts correct.
+  const turnIndexes = new Map<string, number>();
   let content: string;
   try {
     content = fs.readFileSync(filePath, 'utf-8');
@@ -234,7 +238,7 @@ function parseCodexJsonlFile(filePath: string, agent: string, org: string): Cost
       const costUsd = calculateCost(model, inputTokens, outputTokens, cacheWriteTokens, cacheReadTokens);
       const timestamp = raw.timestamp ?? new Date().toISOString();
 
-      entries.push({
+      const entry: CostEntry = {
         timestamp,
         agent,
         org,
@@ -244,7 +248,17 @@ function parseCodexJsonlFile(filePath: string, agent: string, org: string): Cost
         total_tokens: totalTokens,
         cost_usd: costUsd,
         source_file: filePath,
-      });
+      };
+      const turnKey = raw.session_id && raw.turn_id ? `${raw.session_id}\0${raw.turn_id}` : null;
+      if (turnKey) {
+        const priorIndex = turnIndexes.get(turnKey);
+        if (priorIndex !== undefined) entries[priorIndex] = entry;
+        else { turnIndexes.set(turnKey, entries.length); entries.push(entry); }
+      } else {
+        // Old rows without stable provider identity cannot be safely coalesced; preserve them rather than inventing
+        // a lossy timestamp/token heuristic.
+        entries.push(entry);
+      }
     } catch {
       // Skip malformed lines
     }

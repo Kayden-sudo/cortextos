@@ -147,6 +147,25 @@ describe('codex JSONL parsing — flat schema shape', () => {
     expect(scanCodexLogsCosts()).toHaveLength(3);
   });
 
+  it('collapses repeated snapshots for one provider turn to the latest snapshot', () => {
+    writeCodexLog('codex-alpha', [
+      { timestamp: '2026-05-08T01:00:00Z', model: 'gpt-5-codex', input_tokens: 100, output_tokens: 10, session_id: 'session-1', turn_id: 'turn-1' },
+      { timestamp: '2026-05-08T01:00:05Z', model: 'gpt-5-codex', input_tokens: 200, output_tokens: 20, session_id: 'session-1', turn_id: 'turn-1' },
+      { timestamp: '2026-05-08T01:00:10Z', model: 'gpt-5-codex', input_tokens: 200, output_tokens: 20, session_id: 'session-1', turn_id: 'turn-1' },
+    ]);
+    const entries = scanCodexLogsCosts();
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({ timestamp: '2026-05-08T01:00:10Z', input_tokens: 200, output_tokens: 20 });
+  });
+
+  it('does not merge equal turn ids across different provider sessions', () => {
+    writeCodexLog('codex-alpha', [
+      { timestamp: '2026-05-08T01:00:00Z', model: 'gpt-5-codex', input_tokens: 100, output_tokens: 10, session_id: 'session-1', turn_id: 'turn-1' },
+      { timestamp: '2026-05-08T02:00:00Z', model: 'gpt-5-codex', input_tokens: 300, output_tokens: 30, session_id: 'session-2', turn_id: 'turn-1' },
+    ]);
+    expect(scanCodexLogsCosts()).toHaveLength(2);
+  });
+
   it('multi-agent walk produces entries for every codex agent with logs', () => {
     writeCodexLog('codex-alpha', [
       { timestamp: '2026-05-08T01:00:00Z', model: 'gpt-5-codex', input_tokens: 100, output_tokens: 50 },
