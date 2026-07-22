@@ -18,7 +18,7 @@ export type TransitionPhase =
   | 'requested'
   | 'source_checkpointed'
   | 'target_started'
-  | 'target_acknowledged'
+  | 'target_ready'
   | 'restore_verified'
   | 'released';
 
@@ -258,11 +258,11 @@ export class ProviderTransitionCheckpoint {
   targetReady(expectedRevision: number, actor: string, hash: string): ProviderTransitionRecord {
     const record = this.expect('target_started', expectedRevision);
     this.assertHash(record, hash);
-    return this.addReceipt(record, 'RESTORE_READY', actor, { target_ack_at: new Date().toISOString() }, 'target_acknowledged');
+    return this.addReceipt(record, 'RESTORE_READY', actor, { target_ack_at: new Date().toISOString() }, 'target_ready');
   }
 
   restoreVerified(expectedRevision: number, actor: string, hash: string): ProviderTransitionRecord {
-    const record = this.expect('target_acknowledged', expectedRevision);
+    const record = this.expect('target_ready', expectedRevision);
     if (actor !== 'nika') throw new Error('restore verification is owned by nika');
     this.assertHash(record, hash);
     return this.addReceipt(record, 'RESTORE_VERIFIED', actor, { nika_restore_verified_at: new Date().toISOString() }, 'restore_verified');
@@ -333,7 +333,7 @@ export class ProviderTransitionCheckpoint {
   promptBlock(): string {
     const record = this.read();
     if (!record || !record.checkpoint_path || !record.checkpoint_sha256) return '';
-    if (!['source_checkpointed', 'target_started', 'target_acknowledged', 'restore_verified'].includes(record.phase)) return '';
+    if (!['source_checkpointed', 'target_started', 'target_ready', 'restore_verified'].includes(record.phase)) return '';
     this.validateCheckpoint(record);
     return ` PROVIDER TRANSITION: read ${record.checkpoint_path} first (SHA-256 ${record.checkpoint_sha256}); resume its exact open request and next action; then re-read bootstrap/memory/inbox. Do not process ordinary injections or advance any product gate until Nika RESTORE_VERIFIED and Sam PROVIDER_RESTORE_RELEASED.`;
   }
@@ -416,4 +416,3 @@ export class ProviderTransitionCheckpoint {
     try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
   }
 }
-

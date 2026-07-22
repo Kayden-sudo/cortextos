@@ -105,6 +105,7 @@ describe('provider-transition protocol tests 1-22', () => {
     const x = approved();
     const started = x.machine.targetStarted(x.approval.revision, x.approval.checkpoint_sha256!, 'claude-1');
     const ready = x.machine.targetReady(started.revision, 'claude', started.checkpoint_sha256!);
+    expect(ready.phase).toBe('target_ready');
     expect(ready.injection_frozen).toBe(true);
   });
 
@@ -172,8 +173,10 @@ describe('provider-transition protocol tests 1-22', () => {
     const ready = x.machine.targetReady(started.revision, 'claude', started.checkpoint_sha256!);
     expect(() => x.machine.release(ready.revision, 'sam', ready.checkpoint_sha256!)).toThrow('CAS mismatch');
     const verified = x.machine.restoreVerified(ready.revision, 'nika', ready.checkpoint_sha256!);
+    expect(verified.phase).toBe('restore_verified');
     expect(() => x.machine.release(verified.revision, 'nika', verified.checkpoint_sha256!)).toThrow('owned by sam');
     const released = x.machine.release(verified.revision, 'sam', verified.checkpoint_sha256!);
+    expect(released.phase).toBe('released');
     expect(released.injection_frozen).toBe(false);
   });
 
@@ -194,8 +197,11 @@ describe('provider-transition protocol tests 1-22', () => {
     const x = approved();
     const started = x.machine.targetStarted(x.approval.revision, x.approval.checkpoint_sha256!, 'claude-1');
     const ready = x.machine.targetReady(started.revision, 'claude', started.checkpoint_sha256!);
+    expect(ready.phase).toBe('target_ready');
     const verified = x.machine.restoreVerified(ready.revision, 'nika', ready.checkpoint_sha256!);
+    expect(verified.phase).toBe('restore_verified');
     const released = x.machine.release(verified.revision, 'sam', verified.checkpoint_sha256!);
+    expect(released.phase).toBe('released');
     expect(released.receipts.map(r => r.kind)).toEqual(['READY_FOR_PROVIDER_RETURN', 'APPROVE_PROVIDER_RETURN', 'RESTORE_READY', 'RESTORE_VERIFIED', 'PROVIDER_RESTORE_RELEASED']);
     expect(() => x.machine.release(released.revision, 'sam', released.checkpoint_sha256!)).toThrow('CAS mismatch');
   });
