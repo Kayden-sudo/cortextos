@@ -53,6 +53,15 @@ vi.mock('../../../src/bus/reminders.js', () => ({
   getOverdueReminders: vi.fn().mockReturnValue([]),
 }));
 
+const mockTransitionRequest = vi.fn().mockReturnValue({ transition_id: 'transition-1' });
+vi.mock('../../../src/daemon/provider-transition.js', () => ({
+  ProviderTransitionCheckpoint: class {
+    read() { return null; }
+    request(input: unknown) { return mockTransitionRequest(input); }
+    promptBlock() { return ''; }
+  },
+}));
+
 vi.mock('../../../src/utils/paths.js', () => ({
   resolvePaths: vi.fn().mockReturnValue({}),
 }));
@@ -141,7 +150,7 @@ describe('AgentProcess codex-app-server runtime', () => {
     expect(config).toEqual({ runtime: 'claude-code', model: 'claude-sonnet-4-6' });
   });
 
-  it('returns a temporary Codex fallback to the unchanged Claude primary after cap recovery', async () => {
+  it('defers primary return behind a checkpoint intent after cap recovery', async () => {
     const capPath = '/tmp/test-ctx/state/oauth/cap-mode';
     let capMode = 'both-capped';
     fsMocks.existsSync.mockImplementation((path: string) => path === capPath);
@@ -157,15 +166,12 @@ describe('AgentProcess codex-app-server runtime', () => {
     expect(ap.isUsingCapFallback()).toBe(true);
 
     capMode = 'ok';
-    const restorePromise = ap.restorePrimaryAfterCap();
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(capturedOnExit).not.toBeNull();
-    capturedOnExit!(0, 0);
-    await restorePromise;
+    const spawnsBefore = mockCodexAppServerPty.spawn.mock.calls.length;
+    await ap.restorePrimaryAfterCap();
 
-    expect(mockAgentPty.spawn).toHaveBeenCalledWith('fresh', expect.any(String));
-    expect(ap.getStatus().model).toBe('claude-sonnet-4-6');
-    expect(ap.isUsingCapFallback()).toBe(false);
+    expect(mockCodexAppServerPty.spawn.mock.calls.length).toBe(spawnsBefore);
+    expect(ap.isUsingCapFallback()).toBe(true);
+    expect(mockTransitionRequest).toHaveBeenCalledWith(expect.objectContaining({ authoritativeProbe: true }));
   }, 10000);
 
   it('wires Telegram handle to CodexAppServerPTY before start', async () => {

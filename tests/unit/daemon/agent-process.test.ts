@@ -42,6 +42,15 @@ vi.mock('../../../src/bus/reminders.js', () => ({
   getOverdueReminders: vi.fn().mockReturnValue([]),
 }));
 
+const mockTransitionRequest = vi.fn().mockReturnValue({ transition_id: 'transition-1' });
+vi.mock('../../../src/daemon/provider-transition.js', () => ({
+  ProviderTransitionCheckpoint: class {
+    read() { return null; }
+    request(input: unknown) { return mockTransitionRequest(input); }
+    promptBlock() { return ''; }
+  },
+}));
+
 vi.mock('../../../src/utils/paths.js', () => ({
   resolvePaths: vi.fn().mockReturnValue({ stateDir: '/tmp/test-ctx/state/alice' }),
 }));
@@ -543,7 +552,7 @@ describe('AgentProcess - Claude cap fallback', () => {
     expect(ap.getStatus().status).toBe('crashed'); // backoff-respawn scheduled, not parked
   });
 
-  it('an alive wedged Claude session switches to Codex and later returns to Claude primary', async () => {
+  it('an alive wedged Claude session switches to Codex and recovery creates intent without stopping it', async () => {
     const ap = new AgentProcess('alice', mockEnv, {});
     await ap.start();
     expect(ap.getStatus().status).toBe('running');
@@ -558,17 +567,14 @@ describe('AgentProcess - Claude cap fallback', () => {
     expect(ap.isUsingCapFallback()).toBe(true);
     expect(mockPty.kill).toHaveBeenCalled(); // the wedged session was actually stopped
 
-    // Return to the unchanged Claude primary after explicit cap recovery.
+    // Explicit recovery creates a checkpoint intent; lifecycle stays on Codex.
     setCapMode(false);
     const spawnsBefore = mockPty.spawn.mock.calls.length;
-    const restorePromise = ap.restorePrimaryAfterCap();
-    await new Promise(r => setTimeout(r, 100));
-    capturedOnExit!(0, 0);
-    await restorePromise;
-    expect(mockPty.spawn.mock.calls.length).toBeGreaterThan(spawnsBefore);
+    await ap.restorePrimaryAfterCap();
+    expect(mockPty.spawn.mock.calls.length).toBe(spawnsBefore);
     expect(ap.getStatus().status).toBe('running');
-    expect(ap.getStatus().model).toBeUndefined();
-    expect(ap.isUsingCapFallback()).toBe(false);
+    expect(ap.isUsingCapFallback()).toBe(true);
+    expect(mockTransitionRequest).toHaveBeenCalledWith(expect.objectContaining({ authoritativeProbe: true }));
   }, 15000);
 
   it('does not cap-handle a non-Claude primary runtime', async () => {

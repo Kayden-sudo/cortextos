@@ -11,6 +11,7 @@ import { ensureDir } from '../utils/atomic.js';
 import { writeCortextosEnv } from '../utils/env.js';
 import { getOverdueReminders } from '../bus/reminders.js';
 import { resolvePaths } from '../utils/paths.js';
+import { ProviderTransitionCheckpoint } from './provider-transition.js';
 
 type LogFn = (msg: string) => void;
 
@@ -360,6 +361,14 @@ export class AgentProcess {
       return { ok: false, code: 'NOT_RUNNING', message: `agent "${this.name}" is registered but not running (status: ${this.status})` };
     }
 
+    // A provider transition freezes ordinary PTY dequeue. Inbox and cron
+    // producers remain durable; their normal scanners retry after Sam's final
+    // PROVIDER_RESTORE_RELEASED receipt unfreezes the transition.
+    const transition = this.providerTransition().read();
+    if (transition?.injection_frozen) {
+      return { ok: false, code: 'NOT_RUNNING', message: `agent "${this.name}" provider transition ${transition.transition_id} is frozen pending final restore release` };
+    }
+
     if (this.dedup.isDuplicate(content)) {
       this.log('Dedup: skipping duplicate message');
       return { ok: false, code: 'DEDUPED', message: `inject for "${this.name}" deduped — content matches MessageDedup hash window` };
@@ -684,12 +693,19 @@ export class AgentProcess {
    */
   async restorePrimaryAfterCap(): Promise<void> {
     if (!this.capFallbackActive) return;
-    this.log('CAP_RECOVERY: Claude subscription recovered — returning from Codex fallback to configured primary.');
-    this.appendCrashToRestartsLog(0, 0, 'CAP_RECOVERY');
-    await this.stop();
-    this.status = 'stopped';
-    this.parkReason = '';
-    await this.start();
+    const ids = this.readCodexContinuityIds();
+    const transition = this.providerTransition().request({
+      // This entry point is called only after AgentManager's authoritative
+      // recovery probe has written explicit cap-mode "ok". Stored utilization
+      // never calls this method.
+      authoritativeProbe: true,
+      fromRuntime: 'codex-app-server',
+      toRuntime: this.config.runtime || 'claude-code',
+      sourceSessionId: ids.sessionId,
+      sourceLastCompletedTurnId: ids.turnId,
+    });
+    if (!transition) return;
+    this.log(`CAP_RECOVERY_DEFERRED: provider transition ${transition.transition_id} requested; Codex remains live until checkpoint, one-shot approvals, target restore, Nika verification, and independent Sam release.`);
   }
 
   private handleExit(exitCode: number): void {
@@ -962,7 +978,8 @@ export class AgentProcess {
       ? ''
       : ' Send a Telegram message to the user saying you are back online.';
     const fallbackBlock = this.buildCapFallbackPromptBlock();
-    return `You are starting a new session. Current UTC time: ${nowUtc}. Read AGENTS.md when present; otherwise read CLAUDE.md. Then read all bootstrap files named there. External crons are auto-loaded by the daemon — do NOT call CronCreate or CronList for cron restoration.${fallbackBlock}${reminderBlock}${deliverablesBlock}${handoffBlock}${handoffUxOverride}${onlineMessage}${onboardingAppend}`;
+    const transitionBlock = this.providerTransition().promptBlock();
+    return `${transitionBlock} You are starting a new session. Current UTC time: ${nowUtc}. Read AGENTS.md when present; otherwise read CLAUDE.md. Then read all bootstrap files named there. External crons are auto-loaded by the daemon — do NOT call CronCreate or CronList for cron restoration.${fallbackBlock}${reminderBlock}${deliverablesBlock}${handoffBlock}${handoffUxOverride}${onlineMessage}${onboardingAppend}`;
   }
 
   private buildContinuePrompt(): string {
@@ -972,7 +989,28 @@ export class AgentProcess {
     const fallbackBlock = this.buildCapFallbackPromptBlock();
     // Session refresh (--continue) is never a handoff restart.
     this.lastSpawnWasHandoff = false;
-    return `SESSION CONTINUATION: Your runtime process was restarted in continuation mode to reload configs. Current UTC time: ${nowUtc}. Your provider-specific conversation history is preserved. Re-read AGENTS.md when present; otherwise read CLAUDE.md. Then read all bootstrap files named there. External crons are auto-loaded by the daemon — do NOT call CronCreate or CronList for cron restoration.${fallbackBlock}${reminderBlock}${deliverablesBlock} Check inbox and process anything pending. Resume normal operations. Do NOT send a "back online" Telegram — this is a silent config refresh, not a cold boot. Only message the user if you have a pending reply or a material status change.`;
+    const transitionBlock = this.providerTransition().promptBlock();
+    return `${transitionBlock} SESSION CONTINUATION: Your runtime process was restarted in continuation mode to reload configs. Current UTC time: ${nowUtc}. Your provider-specific conversation history is preserved. Re-read AGENTS.md when present; otherwise read CLAUDE.md. Then read all bootstrap files named there. External crons are auto-loaded by the daemon — do NOT call CronCreate or CronList for cron restoration.${fallbackBlock}${reminderBlock}${deliverablesBlock} Check inbox and process anything pending. Resume normal operations. Do NOT send a "back online" Telegram — this is a silent config refresh, not a cold boot. Only message the user if you have a pending reply or a material status change.`;
+  }
+
+  private providerTransition(): ProviderTransitionCheckpoint {
+    return new ProviderTransitionCheckpoint(this.env.ctxRoot, this.name, this.env.agentDir);
+  }
+
+  private readCodexContinuityIds(): { sessionId: string; turnId: string } {
+    const stateDir = join(this.env.ctxRoot, 'state', this.name);
+    let sessionId = 'unknown-session';
+    let turnId = 'unknown-turn';
+    try {
+      const thread = JSON.parse(readFileSync(join(stateDir, 'codex-app-server-thread.json'), 'utf8'));
+      sessionId = String(thread.thread_id ?? thread.threadId ?? thread.session_id ?? sessionId);
+    } catch { /* validation will reject an unbound checkpoint */ }
+    try {
+      const context = JSON.parse(readFileSync(join(stateDir, 'context_status.json'), 'utf8'));
+      sessionId = String(context.session_id ?? sessionId);
+      turnId = String(context.turn_id ?? context.last_completed_turn_id ?? turnId);
+    } catch { /* validation will reject an unbound checkpoint */ }
+    return { sessionId, turnId };
   }
 
   private buildCapFallbackPromptBlock(): string {

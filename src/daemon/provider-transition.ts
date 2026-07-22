@@ -1,0 +1,419 @@
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fsyncSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  writeFileSync,
+} from 'fs';
+import { createHash, randomUUID } from 'crypto';
+import { dirname, isAbsolute, join, relative, resolve } from 'path';
+import { ensureDir } from '../utils/atomic.js';
+
+export type TransitionPhase =
+  | 'requested'
+  | 'source_checkpointed'
+  | 'target_started'
+  | 'target_acknowledged'
+  | 'restore_verified'
+  | 'released';
+
+export interface TransitionReceipt {
+  kind: 'READY_FOR_PROVIDER_RETURN' | 'APPROVE_PROVIDER_RETURN' | 'RESTORE_READY' | 'RESTORE_VERIFIED' | 'PROVIDER_RESTORE_RELEASED';
+  actor: string;
+  at: string;
+  transition_id: string;
+  checkpoint_sha256: string;
+  revision: number;
+}
+
+export interface InFlightAction {
+  action_id: string;
+  idempotency_key: string;
+  kind: string;
+  target: string;
+  phase: 'prepared' | 'committed' | 'recorded';
+  child_pid?: number;
+  receipt_path?: string;
+}
+
+export interface SharedWriter {
+  agent: string;
+  worktree: string;
+  state: 'quiescent' | 'clean_paused' | 'active';
+  head?: string;
+  dirty_fingerprint?: string;
+}
+
+export interface MaterialSnapshot {
+  inbox_cursor: string;
+  cron_cursor: string;
+  filesystem_fingerprint: string;
+  task_fingerprint: string;
+  gate_fingerprint: string;
+  worker_fingerprint: string;
+  pending_inbox_ids: string[];
+  pending_cron_ids: string[];
+}
+
+export interface ProviderTransitionRecord {
+  version: 1;
+  revision: number;
+  transition_id: string;
+  phase: TransitionPhase;
+  from_runtime: string;
+  to_runtime: string;
+  source_session_id: string;
+  source_last_completed_turn_id: string;
+  requested_at: string;
+  checkpoint_path: string | null;
+  checkpoint_sha256: string | null;
+  checkpoint_sidecar_path: string | null;
+  source_ack_at: string | null;
+  nika_approval_at: string | null;
+  target_started_at: string | null;
+  target_session_id: string | null;
+  target_ack_at: string | null;
+  nika_restore_verified_at: string | null;
+  sam_release_at: string | null;
+  invalidated_at: string | null;
+  invalidation_reason: string | null;
+  failure_reason: string | null;
+  defer_reason: string | null;
+  injection_frozen: boolean;
+  material_snapshot: MaterialSnapshot | null;
+  shared_writers: SharedWriter[];
+  in_flight_actions: InFlightAction[];
+  receipts: TransitionReceipt[];
+}
+
+export interface CheckpointInput {
+  markdown: string;
+  sourceSessionId: string;
+  sourceLastCompletedTurnId: string;
+  idle: boolean;
+  lastCompletedAt: string;
+  idleMarkerAt: string;
+  sharedWriters: SharedWriter[];
+  inFlightActions: InFlightAction[];
+  materialSnapshot: MaterialSnapshot;
+}
+
+const receiptOrder: TransitionReceipt['kind'][] = [
+  'READY_FOR_PROVIDER_RETURN',
+  'APPROVE_PROVIDER_RETURN',
+  'RESTORE_READY',
+  'RESTORE_VERIFIED',
+  'PROVIDER_RESTORE_RELEASED',
+];
+
+function sha256(bytes: string | Buffer): string {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+function stableSnapshot(value: MaterialSnapshot): string {
+  return sha256(JSON.stringify(value));
+}
+
+/** Durable, fail-closed state machine. It performs no lifecycle action itself. */
+export class ProviderTransitionCheckpoint {
+  readonly stateDir: string;
+  readonly recordPath: string;
+
+  constructor(
+    private readonly ctxRoot: string,
+    private readonly agent: string,
+    private readonly workspace: string,
+  ) {
+    this.stateDir = join(ctxRoot, 'state', agent);
+    this.recordPath = join(this.stateDir, 'provider-transition.json');
+  }
+
+  read(): ProviderTransitionRecord | null {
+    if (!existsSync(this.recordPath)) return null;
+    return JSON.parse(readFileSync(this.recordPath, 'utf8')) as ProviderTransitionRecord;
+  }
+
+  request(input: {
+    authoritativeProbe: boolean;
+    fromRuntime: string;
+    toRuntime: string;
+    sourceSessionId: string;
+    sourceLastCompletedTurnId: string;
+    now?: string;
+  }): ProviderTransitionRecord | null {
+    if (!input.authoritativeProbe) return null;
+    const existing = this.read();
+    if (existing && existing.phase !== 'released') return existing;
+    const record: ProviderTransitionRecord = {
+      version: 1,
+      revision: 1,
+      transition_id: randomUUID(),
+      phase: 'requested',
+      from_runtime: input.fromRuntime,
+      to_runtime: input.toRuntime,
+      source_session_id: input.sourceSessionId,
+      source_last_completed_turn_id: input.sourceLastCompletedTurnId,
+      requested_at: input.now ?? new Date().toISOString(),
+      checkpoint_path: null,
+      checkpoint_sha256: null,
+      checkpoint_sidecar_path: null,
+      source_ack_at: null,
+      nika_approval_at: null,
+      target_started_at: null,
+      target_session_id: null,
+      target_ack_at: null,
+      nika_restore_verified_at: null,
+      sam_release_at: null,
+      invalidated_at: null,
+      invalidation_reason: null,
+      failure_reason: null,
+      defer_reason: null,
+      injection_frozen: true,
+      material_snapshot: null,
+      shared_writers: [],
+      in_flight_actions: [],
+      receipts: [],
+    };
+    this.atomicRecord(record);
+    return record;
+  }
+
+  checkpoint(expectedRevision: number, input: CheckpointInput): ProviderTransitionRecord {
+    const record = this.expect('requested', expectedRevision);
+    this.assertQuiescent(record, input);
+    if (input.sourceSessionId !== record.source_session_id) throw new Error('source session mismatch');
+    if (input.sourceLastCompletedTurnId !== record.source_last_completed_turn_id) throw new Error('source turn mismatch');
+    if (Date.parse(input.lastCompletedAt) < Date.parse(record.requested_at)) throw new Error('completed turn predates request');
+    if (Date.parse(input.idleMarkerAt) < Date.parse(input.lastCompletedAt)) throw new Error('idle marker is stale');
+    if (!input.markdown.includes(record.transition_id) || !input.markdown.includes(record.source_session_id)) {
+      throw new Error('checkpoint is not bound to transition and source session');
+    }
+    if (!input.markdown.trimEnd().endsWith('READY_FOR_PROVIDER_RETURN')) {
+      throw new Error('checkpoint lacks final READY_FOR_PROVIDER_RETURN marker');
+    }
+
+    const handoffDir = join(this.workspace, 'memory', 'handoffs');
+    ensureDir(handoffDir);
+    const finalPath = join(handoffDir, `provider-transition-${record.transition_id}.md`);
+    const tempPath = `${finalPath}.tmp-${process.pid}-${randomUUID()}`;
+    const fd = openSync(tempPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
+    try {
+      writeFileSync(fd, input.markdown, 'utf8');
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tempPath, finalPath);
+    const dirFd = openSync(dirname(finalPath), constants.O_RDONLY);
+    try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+
+    const digest = sha256(readFileSync(finalPath));
+    const sidecar = `${finalPath}.sha256`;
+    const sidecarFd = openSync(sidecar, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o400);
+    try {
+      writeFileSync(sidecarFd, `${digest}  ${finalPath}\n`, 'utf8');
+      fsyncSync(sidecarFd);
+    } finally {
+      closeSync(sidecarFd);
+    }
+
+    const next = this.advance(record, 'source_checkpointed', {
+      checkpoint_path: finalPath,
+      checkpoint_sha256: digest,
+      checkpoint_sidecar_path: sidecar,
+      source_ack_at: new Date().toISOString(),
+      material_snapshot: input.materialSnapshot,
+      shared_writers: input.sharedWriters,
+      in_flight_actions: input.inFlightActions,
+    });
+    next.receipts = [this.receipt(next, 'READY_FOR_PROVIDER_RETURN', this.agent)];
+    this.atomicRecord(next);
+    return next;
+  }
+
+  approve(expectedRevision: number, actor: string, hash: string): ProviderTransitionRecord {
+    const record = this.expect('source_checkpointed', expectedRevision);
+    this.assertHash(record, hash);
+    if (actor !== 'nika') throw new Error('provider return approval is owned by nika');
+    return this.addReceipt(record, 'APPROVE_PROVIDER_RETURN', actor, { nika_approval_at: new Date().toISOString() });
+  }
+
+  targetStarted(expectedRevision: number, hash: string, targetSessionId: string): ProviderTransitionRecord {
+    const record = this.expect('source_checkpointed', expectedRevision);
+    this.requireReceipt(record, 'APPROVE_PROVIDER_RETURN');
+    this.assertHash(record, hash);
+    const next = this.advance(record, 'target_started', {
+      target_started_at: new Date().toISOString(),
+      target_session_id: targetSessionId,
+    });
+    this.atomicRecord(next);
+    return next;
+  }
+
+  targetReady(expectedRevision: number, actor: string, hash: string): ProviderTransitionRecord {
+    const record = this.expect('target_started', expectedRevision);
+    this.assertHash(record, hash);
+    return this.addReceipt(record, 'RESTORE_READY', actor, { target_ack_at: new Date().toISOString() }, 'target_acknowledged');
+  }
+
+  restoreVerified(expectedRevision: number, actor: string, hash: string): ProviderTransitionRecord {
+    const record = this.expect('target_acknowledged', expectedRevision);
+    if (actor !== 'nika') throw new Error('restore verification is owned by nika');
+    this.assertHash(record, hash);
+    return this.addReceipt(record, 'RESTORE_VERIFIED', actor, { nika_restore_verified_at: new Date().toISOString() }, 'restore_verified');
+  }
+
+  release(expectedRevision: number, actor: string, hash: string): ProviderTransitionRecord {
+    const record = this.expect('restore_verified', expectedRevision);
+    if (actor !== 'sam') throw new Error('provider restore release is owned by sam');
+    this.assertHash(record, hash);
+    return this.addReceipt(record, 'PROVIDER_RESTORE_RELEASED', actor, {
+      sam_release_at: new Date().toISOString(),
+      injection_frozen: false,
+    }, 'released');
+  }
+
+  invalidate(expectedRevision: number, reason: string): ProviderTransitionRecord {
+    const record = this.read();
+    if (!record || record.revision !== expectedRevision) throw new Error('transition CAS mismatch');
+    const now = new Date().toISOString();
+    const next: ProviderTransitionRecord = {
+      ...record,
+      revision: record.revision + 1,
+      phase: 'requested',
+      checkpoint_path: null,
+      checkpoint_sha256: null,
+      checkpoint_sidecar_path: null,
+      source_ack_at: null,
+      nika_approval_at: null,
+      target_started_at: null,
+      target_session_id: null,
+      target_ack_at: null,
+      nika_restore_verified_at: null,
+      sam_release_at: null,
+      invalidated_at: now,
+      invalidation_reason: reason,
+      failure_reason: null,
+      injection_frozen: true,
+      material_snapshot: null,
+      receipts: [],
+    };
+    this.atomicRecord(next);
+    return next;
+  }
+
+  failTarget(expectedRevision: number, reason: string): ProviderTransitionRecord {
+    const next = this.invalidate(expectedRevision, `target failure: ${reason}`);
+    next.failure_reason = reason;
+    this.atomicRecord(next);
+    return next;
+  }
+
+  defer(expectedRevision: number, reason: string): ProviderTransitionRecord {
+    const record = this.expect('requested', expectedRevision);
+    const next = { ...record, revision: record.revision + 1, defer_reason: reason };
+    this.atomicRecord(next);
+    return next;
+  }
+
+  assertMaterialState(expectedRevision: number, current: MaterialSnapshot): void {
+    const record = this.read();
+    if (!record || record.revision !== expectedRevision) throw new Error('transition CAS mismatch');
+    if (record.material_snapshot && stableSnapshot(record.material_snapshot) !== stableSnapshot(current)) {
+      this.invalidate(expectedRevision, 'material post-hash state changed');
+      throw new Error('transition invalidated by material post-hash state change');
+    }
+  }
+
+  promptBlock(): string {
+    const record = this.read();
+    if (!record || !record.checkpoint_path || !record.checkpoint_sha256) return '';
+    if (!['source_checkpointed', 'target_started', 'target_acknowledged', 'restore_verified'].includes(record.phase)) return '';
+    this.validateCheckpoint(record);
+    return ` PROVIDER TRANSITION: read ${record.checkpoint_path} first (SHA-256 ${record.checkpoint_sha256}); resume its exact open request and next action; then re-read bootstrap/memory/inbox. Do not process ordinary injections or advance any product gate until Nika RESTORE_VERIFIED and Sam PROVIDER_RESTORE_RELEASED.`;
+  }
+
+  validateCheckpoint(record = this.read()): void {
+    if (!record?.checkpoint_path || !record.checkpoint_sha256 || !record.checkpoint_sidecar_path) throw new Error('checkpoint incomplete');
+    const workspace = realpathSync(this.workspace);
+    const path = realpathSync(record.checkpoint_path);
+    const rel = relative(workspace, path);
+    if (!isAbsolute(path) || rel.startsWith('..') || isAbsolute(rel)) throw new Error('checkpoint outside workspace');
+    const stat = lstatSync(path);
+    if (!stat.isFile() || stat.size === 0) throw new Error('checkpoint empty or not a file');
+    if (stat.mtimeMs < Date.parse(record.requested_at)) throw new Error('checkpoint stale');
+    const bytes = readFileSync(path);
+    if (sha256(bytes) !== record.checkpoint_sha256) throw new Error('checkpoint hash mismatch');
+    const sidecar = readFileSync(record.checkpoint_sidecar_path, 'utf8');
+    if (!sidecar.startsWith(record.checkpoint_sha256)) throw new Error('checkpoint sidecar mismatch');
+    const body = bytes.toString('utf8');
+    if (!body.includes(record.transition_id) || !body.includes(record.source_session_id)) throw new Error('checkpoint binding mismatch');
+  }
+
+  private assertQuiescent(record: ProviderTransitionRecord, input: CheckpointInput): void {
+    if (!input.idle) throw new Error('source is not idle');
+    const activeWriter = input.sharedWriters.find(w => w.state === 'active');
+    if (activeWriter) throw new Error(`shared writer ${activeWriter.agent} is active`);
+    const unsafe = input.inFlightActions.find(a => a.phase !== 'recorded' || a.child_pid !== undefined);
+    if (unsafe) throw new Error(`in-flight action ${unsafe.action_id} is not durably complete`);
+    if (!record.injection_frozen) throw new Error('injection dequeue must be frozen');
+  }
+
+  private expect(phase: TransitionPhase, revision: number): ProviderTransitionRecord {
+    const record = this.read();
+    if (!record || record.phase !== phase || record.revision !== revision) throw new Error('transition CAS mismatch');
+    return record;
+  }
+
+  private assertHash(record: ProviderTransitionRecord, hash: string): void {
+    if (!record.checkpoint_sha256 || record.checkpoint_sha256 !== hash) throw new Error('stale or mismatched checkpoint hash');
+    this.validateCheckpoint(record);
+  }
+
+  private requireReceipt(record: ProviderTransitionRecord, kind: TransitionReceipt['kind']): void {
+    if (!record.receipts.some(r => r.kind === kind)) throw new Error(`missing ${kind} receipt`);
+  }
+
+  private receipt(record: ProviderTransitionRecord, kind: TransitionReceipt['kind'], actor: string): TransitionReceipt {
+    return { kind, actor, at: new Date().toISOString(), transition_id: record.transition_id, checkpoint_sha256: record.checkpoint_sha256!, revision: record.revision };
+  }
+
+  private addReceipt(
+    record: ProviderTransitionRecord,
+    kind: TransitionReceipt['kind'],
+    actor: string,
+    fields: Partial<ProviderTransitionRecord>,
+    phase: TransitionPhase = record.phase,
+  ): ProviderTransitionRecord {
+    if (record.receipts.some(r => r.kind === kind)) throw new Error(`${kind} receipt is non-replayable`);
+    const expected = receiptOrder[record.receipts.length];
+    if (expected !== kind) throw new Error(`receipt out of order: expected ${expected}`);
+    const next = this.advance(record, phase, fields);
+    next.receipts = [...record.receipts, this.receipt(next, kind, actor)];
+    this.atomicRecord(next);
+    return next;
+  }
+
+  private advance(record: ProviderTransitionRecord, phase: TransitionPhase, fields: Partial<ProviderTransitionRecord>): ProviderTransitionRecord {
+    return { ...record, ...fields, revision: record.revision + 1, phase };
+  }
+
+  private atomicRecord(record: ProviderTransitionRecord): void {
+    ensureDir(this.stateDir);
+    const temp = `${this.recordPath}.tmp-${process.pid}-${randomUUID()}`;
+    const fd = openSync(temp, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
+    try {
+      writeFileSync(fd, `${JSON.stringify(record, null, 2)}\n`, 'utf8');
+      fsyncSync(fd);
+    } finally { closeSync(fd); }
+    renameSync(temp, this.recordPath);
+    const dirFd = openSync(dirname(this.recordPath), constants.O_RDONLY);
+    try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+  }
+}
+
