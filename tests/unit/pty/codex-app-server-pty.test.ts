@@ -525,12 +525,23 @@ Reply using: cortextos bus send-telegram 7902084931 '<your reply>'
     expect(out?.replyDirective).toContain('cortextos bus send-telegram 7902084931');
   });
 
-  it('callback: preserves callback_data when Telegram omits message_id', () => {
+  it('callback: preserves the exact Karan callback_data and message_id 509 envelope', () => {
     const inject = `=== TELEGRAM from Liam (chat_id:7902084931) ===
 callback_data: vok:240d25d0-1093-4248-b747-e7bf9a51ee87
+message_id: 509
 Reply using: cortextos bus send-telegram 7902084931 '<your reply>'
 `;
-    expect(extract(inject)).toBe('callback_data: vok:240d25d0-1093-4248-b747-e7bf9a51ee87');
+    expect(extract(inject)).toBe(
+      'callback_data: vok:240d25d0-1093-4248-b747-e7bf9a51ee87\nmessage_id: 509',
+    );
+  });
+
+  it('callback: preserves callback_data when Telegram omits message_id', () => {
+    const inject = `=== TELEGRAM from Liam (chat_id:7902084931) ===
+callback_data: custom:without-message-id
+Reply using: cortextos bus send-telegram 7902084931 '<your reply>'
+`;
+    expect(extract(inject)).toBe('callback_data: custom:without-message-id');
   });
 
   it('photo: surfaces both caption and local_file path', () => {
