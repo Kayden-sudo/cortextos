@@ -702,15 +702,13 @@ busCommand
   .description('Create a new experiment proposal')
   .argument('<metric>', 'Metric to measure')
   .argument('<hypothesis>', 'Hypothesis to test')
-  .option('--cycle <name>', 'Experiment cycle name')
   .option('--surface <path>', 'Surface file path')
   .option('--direction <dir>', 'Direction: higher or lower', 'higher')
   .option('--window <dur>', 'Measurement window', '24h')
-  .action(async (metric: string, hypothesis: string, opts: { cycle?: string; surface?: string; direction?: string; window?: string }) => {
+  .action(async (metric: string, hypothesis: string, opts: { surface?: string; direction?: string; window?: string }) => {
     const env = resolveEnv();
     const agentDir = env.agentDir || process.cwd();
     const id = createExperiment(agentDir, env.agentName, metric, hypothesis, {
-      cycle: opts.cycle,
       surface: opts.surface,
       direction: opts.direction as 'higher' | 'lower',
       window: opts.window,
