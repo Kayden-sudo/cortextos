@@ -97,6 +97,7 @@ async function main(): Promise<void> {
   if (!cw) return;
 
   const payload = JSON.stringify({
+    runtime: 'claude-code',
     used_percentage: typeof cw.used_percentage === 'number' ? cw.used_percentage : null,
     context_window_size: cw.context_window_size ?? null,
     exceeds_200k_tokens: Boolean(cw.exceeds_200k_tokens),

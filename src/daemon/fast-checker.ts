@@ -1218,7 +1218,7 @@ Reply using: cortextos bus send-telegram ${chatId} '<your reply>'
    * Re-reads from disk only when the file has changed so dashboard updates take effect
    * within one poll cycle without a daemon restart.
    */
-  private getCtxThresholds(): { warn: number; handoff: number } {
+  private getCtxThresholds(): { warn: number; handoff: number; enabled: boolean } {
     try {
       const configPath = join(this.agent.getAgentDir(), 'config.json');
       const mtime = statSync(configPath).mtimeMs;
@@ -1227,13 +1227,23 @@ Reply using: cortextos bus send-telegram ${chatId} '<your reply>'
         const config = this.agent.getConfig();
         config.ctx_warning_threshold = cfg.ctx_warning_threshold;
         config.ctx_handoff_threshold = cfg.ctx_handoff_threshold;
+        config.codex_ctx_warning_threshold = cfg.codex_ctx_warning_threshold;
+        config.codex_ctx_handoff_threshold = cfg.codex_ctx_handoff_threshold;
         this.ctxConfigMtime = mtime;
       }
     } catch { /* keep stale values */ }
     const config = this.agent.getConfig();
+    if (this.agent.getActiveRuntime() === 'codex-app-server') {
+      return {
+        warn: config.codex_ctx_warning_threshold ?? 85,
+        handoff: config.codex_ctx_handoff_threshold ?? 95,
+        enabled: true,
+      };
+    }
     return {
       warn: config.ctx_warning_threshold ?? 70,
       handoff: config.ctx_handoff_threshold ?? 80,
+      enabled: config.ctx_handoff_threshold !== undefined,
     };
   }
 
@@ -1268,6 +1278,11 @@ Reply using: cortextos bus send-telegram ${chatId} '<your reply>'
       const data = JSON.parse(raw);
       const age = now - new Date(data.written_at || 0).getTime();
       if (age > 10 * 60_000) return; // stale file — skip
+      const activeRuntime = this.agent.getActiveRuntime();
+      const statusRuntime = typeof data.runtime === 'string' ? data.runtime : null;
+      // Legacy untagged files belong to Claude. Never let one provider's
+      // context snapshot trigger lifecycle actions in another provider.
+      if (statusRuntime ? statusRuntime !== activeRuntime : activeRuntime !== 'claude-code') return;
       pct = typeof data.used_percentage === 'number' ? data.used_percentage : null;
       exceeds200k = Boolean(data.exceeds_200k_tokens);
 
@@ -1294,10 +1309,10 @@ Reply using: cortextos bus send-telegram ${chatId} '<your reply>'
       return;
     }
 
-    const { warn, handoff } = this.getCtxThresholds();
+    const { warn, handoff, enabled } = this.getCtxThresholds();
 
     // No threshold configured — observe-only mode (log but don't act)
-    if (this.agent.getConfig().ctx_handoff_threshold === undefined) return;
+    if (!enabled) return;
 
     const effectivePct = pct ?? (exceeds200k ? 101 : null);
     if (effectivePct === null) return;
@@ -1326,7 +1341,7 @@ Reply using: cortextos bus send-telegram ${chatId} '<your reply>'
       // Reset context_status.json so the new session doesn't re-trigger immediately
       const statusPath = join(this.paths.stateDir, 'context_status.json');
       try {
-        writeFileSync(statusPath, JSON.stringify({ used_percentage: 0, exceeds_200k_tokens: false, written_at: new Date().toISOString() }));
+        writeFileSync(statusPath, JSON.stringify({ runtime: this.agent.getActiveRuntime(), used_percentage: 0, exceeds_200k_tokens: false, written_at: new Date().toISOString() }));
       } catch { /* non-fatal */ }
       const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19) + 'Z';
       const handoffPrompt = `[CONTEXT HANDOFF REQUIRED] Context is at ${Math.round(effectivePct)}%. Write a handoff document to memory/handoffs/handoff-${ts}.md with these sections: ## Current Tasks, ## Next Actions, ## Active Crons, ## Key Context, ## Files Modified This Session. Then run: cortextos bus hard-restart --reason "context handoff at ${Math.round(effectivePct)}%" --handoff-doc <absolute path to the handoff doc you just wrote>. Do this NOW before the context window is exhausted.`;
@@ -1398,7 +1413,7 @@ Reply using: cortextos bus send-telegram ${chatId} '<your reply>'
     // Tier 2 immediately by reading the stale high-% value from the previous session.
     const statusPath = join(this.paths.stateDir, 'context_status.json');
     try {
-      writeFileSync(statusPath, JSON.stringify({ used_percentage: 0, exceeds_200k_tokens: false, written_at: new Date().toISOString() }));
+      writeFileSync(statusPath, JSON.stringify({ runtime: this.agent.getActiveRuntime(), used_percentage: 0, exceeds_200k_tokens: false, written_at: new Date().toISOString() }));
     } catch { /* non-fatal */ }
 
     // sessionRefresh() does stop() + start(); shouldContinue() will return false

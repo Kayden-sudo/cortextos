@@ -196,6 +196,10 @@ export interface AgentConfig {
   ctx_warning_threshold?: number;
   /** Context window % at which to inject handoff prompt and hard-restart. Default: 80. */
   ctx_handoff_threshold?: number;
+  /** Codex-only warning threshold. Defaults to 85 without changing Claude policy. */
+  codex_ctx_warning_threshold?: number;
+  /** Codex-only handoff threshold. Defaults to 95; native compaction gets priority. */
+  codex_ctx_handoff_threshold?: number;
   /**
    * Fallback context window cap (tokens) for codex-app-server agents when the
    * server's `thread/tokenUsage/updated` event reports `modelContextWindow=null`.

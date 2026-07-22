@@ -1,6 +1,6 @@
-import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'fs';
+import { appendFileSync, existsSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'fs';
 import { join } from 'path';
-import { homedir } from 'os';
+import { homedir, platform } from 'os';
 import { randomBytes } from 'crypto';
 import type { AgentConfig, CtxEnv } from '../types/index.js';
 import { OutputBuffer } from './output-buffer.js';
@@ -145,6 +145,7 @@ export class CodexAppServerPTY {
     this._alive = true;
 
     try {
+      await this.reapStaleAppServerProcs();
       await this.startAppServerWithRetry();
       await this.connectRpc();
       await this.initializeRpc();
@@ -196,6 +197,9 @@ export class CodexAppServerPTY {
       }
       this._appServerPty = null;
     }
+    // node-pty may terminate the CLI wrapper before its native app-server
+    // child. Reap asynchronously so Codex -> Claude failback cannot leak it.
+    void this.reapStaleAppServerProcs();
     this.removeSocket();
     this._onExitHandler?.(0, undefined);
     this._onExitHandler = null;
@@ -478,25 +482,25 @@ export class CodexAppServerPTY {
   }
 
   private async startOrResumeThread(mode: 'fresh' | 'continue'): Promise<void> {
-    const persisted = this.readThreadState();
-    if (persisted) {
-      try {
-        const resumed = await this.request<ThreadResponse>('thread/resume', {
-          threadId: persisted.threadId,
-          cwd: this._cwd,
-          ...THREAD_PERMISSION_OVERRIDES,
-          config: { features: { goals: true } },
-          excludeTurns: true,
-          persistExtendedHistory: true,
-        });
-        this.setThreadId(resumed.result?.thread.id || persisted.threadId);
-        return;
-      } catch (err) {
-        this._outputBuffer.push(`[codex-app-server] persisted resume failed: ${err}\n`);
-      }
-    }
-
     if (mode === 'continue') {
+      const persisted = this.readThreadState();
+      if (persisted) {
+        try {
+          const resumed = await this.request<ThreadResponse>('thread/resume', {
+            threadId: persisted.threadId,
+            cwd: this._cwd,
+            ...THREAD_PERMISSION_OVERRIDES,
+            config: { features: { goals: true } },
+            excludeTurns: true,
+            persistExtendedHistory: true,
+          });
+          this.setThreadId(resumed.result?.thread.id || persisted.threadId);
+          return;
+        } catch (err) {
+          this._outputBuffer.push(`[codex-app-server] persisted resume failed: ${err}\n`);
+        }
+      }
+
       const latest = await this.findLatestThreadForCwd();
       if (latest) {
         const resumed = await this.request<ThreadResponse>('thread/resume', {
@@ -792,25 +796,28 @@ export class CodexAppServerPTY {
   private writeContextStatus(params: Record<string, unknown>): void {
     const tokenUsage = isRecord(params.tokenUsage) ? params.tokenUsage : null;
     if (!tokenUsage) return;
-    const total = isRecord(tokenUsage.total) ? tokenUsage.total : null;
-    if (!total) return;
-    const totalTokens = typeof total.totalTokens === 'number' ? total.totalTokens : null;
-    if (totalTokens === null) return;
+    // `total` is cumulative lifetime telemetry across turns. Only `last`
+    // represents the live context snapshot.
+    const last = isRecord(tokenUsage.last) ? tokenUsage.last : null;
+    if (!last) return;
+    const contextTokens = typeof last.totalTokens === 'number' ? last.totalTokens : null;
+    if (contextTokens === null) return;
 
     const modelContextWindow = typeof tokenUsage.modelContextWindow === 'number'
       ? tokenUsage.modelContextWindow
       : null;
     const cap = modelContextWindow ?? this._config.codex_context_cap ?? 256000;
-    const usedPct = cap > 0 ? Math.min(100, (totalTokens / cap) * 100) : null;
+    const usedPct = cap > 0 ? Math.min(100, (contextTokens / cap) * 100) : null;
 
-    const inputTokens = typeof total.inputTokens === 'number' ? total.inputTokens : 0;
-    const outputTokens = typeof total.outputTokens === 'number' ? total.outputTokens : 0;
-    const cachedInputTokens = typeof total.cachedInputTokens === 'number' ? total.cachedInputTokens : 0;
+    const inputTokens = typeof last.inputTokens === 'number' ? last.inputTokens : 0;
+    const outputTokens = typeof last.outputTokens === 'number' ? last.outputTokens : 0;
+    const cachedInputTokens = typeof last.cachedInputTokens === 'number' ? last.cachedInputTokens : 0;
 
     const payload = JSON.stringify({
+      runtime: 'codex-app-server',
       used_percentage: usedPct,
       context_window_size: cap,
-      exceeds_200k_tokens: totalTokens > 200000,
+      exceeds_200k_tokens: contextTokens > 200000,
       current_usage: {
         input_tokens: inputTokens,
         output_tokens: outputTokens,
@@ -837,8 +844,8 @@ export class CodexAppServerPTY {
   private appendCodexTokenLog(params: Record<string, unknown>): void {
     const tokenUsage = isRecord(params.tokenUsage) ? params.tokenUsage : null;
     if (!tokenUsage) return;
-    const total = isRecord(tokenUsage.total) ? tokenUsage.total : null;
-    if (!total) return;
+    const last = isRecord(tokenUsage.last) ? tokenUsage.last : null;
+    if (!last) return;
 
     const turnId = typeof params.turnId === 'string' ? params.turnId : null;
     if (!turnId || !this._threadId) return;
@@ -846,9 +853,9 @@ export class CodexAppServerPTY {
     const entry = {
       timestamp: new Date().toISOString(),
       model: this._config.model || 'gpt-5-codex',
-      input_tokens: typeof total.inputTokens === 'number' ? total.inputTokens : 0,
-      output_tokens: typeof total.outputTokens === 'number' ? total.outputTokens : 0,
-      cache_read_tokens: typeof total.cachedInputTokens === 'number' ? total.cachedInputTokens : 0,
+      input_tokens: typeof last.inputTokens === 'number' ? last.inputTokens : 0,
+      output_tokens: typeof last.outputTokens === 'number' ? last.outputTokens : 0,
+      cache_read_tokens: typeof last.cachedInputTokens === 'number' ? last.cachedInputTokens : 0,
       cache_write_tokens: 0,
       session_id: this._threadId,
       turn_id: turnId,
@@ -915,6 +922,35 @@ export class CodexAppServerPTY {
       }
     }
     this.removeSocket();
+  }
+
+  /** Reap only stale Codex app-server processes stamped for this agent. */
+  private async reapStaleAppServerProcs(): Promise<void> {
+    if (platform() !== 'linux') return;
+    const marker = `CTX_AGENT_NAME=${this._env.agentName}\0`;
+    const stale: number[] = [];
+    let entries: string[];
+    try { entries = readdirSync('/proc'); } catch { return; }
+    for (const entry of entries) {
+      if (!/^\d+$/.test(entry)) continue;
+      const pid = Number(entry);
+      if (pid === process.pid) continue;
+      let cmdline: string;
+      let environ: string;
+      try { cmdline = readFileSync(`/proc/${pid}/cmdline`, 'utf-8'); } catch { continue; }
+      if (!cmdline.includes('codex') || !cmdline.includes('app-server')) continue;
+      try { environ = readFileSync(`/proc/${pid}/environ`, 'utf-8'); } catch { continue; }
+      if (!environ.includes(marker)) continue;
+      stale.push(pid);
+    }
+    if (stale.length === 0) return;
+    this._outputBuffer.push(`[codex-app-server] reaping ${stale.length} stale process(es) for ${this._env.agentName}\n`);
+    for (const pid of stale) { try { process.kill(pid, 'SIGTERM'); } catch { /* raced */ } }
+    await sleep(2000);
+    for (const pid of stale) {
+      try { process.kill(pid, 0); } catch { continue; }
+      try { process.kill(pid, 'SIGKILL'); } catch { /* raced */ }
+    }
   }
 
   private writeIdleFlag(): void {

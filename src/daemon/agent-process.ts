@@ -118,10 +118,14 @@ export class AgentProcess {
     // When both Claude subscriptions are capped, Claude agents temporarily use
     // the already-authenticated Codex app-server runtime. A later start after
     // cap recovery automatically selects the configured Claude runtime again.
+    const previousRuntime = this.activeRuntime;
     const runtimeSelection = this.selectRuntimeForStart();
     this.activeRuntime = runtimeSelection.runtime;
     this.activeModel = runtimeSelection.config.model;
     this.capFallbackActive = runtimeSelection.isCapFallback;
+    if (previousRuntime !== this.activeRuntime) {
+      this.resetContextStatusForRuntime(this.activeRuntime);
+    }
 
     // Determine start mode using the selected runtime's own continuity store.
     const mode = this.shouldContinue(this.activeRuntime) ? 'continue' : 'fresh';
@@ -456,6 +460,11 @@ export class AgentProcess {
    */
   getConfig(): AgentConfig {
     return this.config;
+  }
+
+  /** Effective runtime for this process; configured primary remains unchanged. */
+  getActiveRuntime(): NonNullable<AgentConfig['runtime']> {
+    return this.activeRuntime;
   }
 
   // --- Private methods ---
@@ -953,7 +962,7 @@ export class AgentProcess {
       ? ''
       : ' Send a Telegram message to the user saying you are back online.';
     const fallbackBlock = this.buildCapFallbackPromptBlock();
-    return `You are starting a new session. Current UTC time: ${nowUtc}. Read AGENTS.md and all bootstrap files listed there. External crons are auto-loaded by the daemon — do NOT call CronCreate or CronList for cron restoration.${fallbackBlock}${reminderBlock}${deliverablesBlock}${handoffBlock}${handoffUxOverride}${onlineMessage}${onboardingAppend}`;
+    return `You are starting a new session. Current UTC time: ${nowUtc}. Read AGENTS.md when present; otherwise read CLAUDE.md. Then read all bootstrap files named there. External crons are auto-loaded by the daemon — do NOT call CronCreate or CronList for cron restoration.${fallbackBlock}${reminderBlock}${deliverablesBlock}${handoffBlock}${handoffUxOverride}${onlineMessage}${onboardingAppend}`;
   }
 
   private buildContinuePrompt(): string {
@@ -963,12 +972,26 @@ export class AgentProcess {
     const fallbackBlock = this.buildCapFallbackPromptBlock();
     // Session refresh (--continue) is never a handoff restart.
     this.lastSpawnWasHandoff = false;
-    return `SESSION CONTINUATION: Your CLI process was restarted with --continue to reload configs. Current UTC time: ${nowUtc}. Your full conversation history is preserved. Re-read AGENTS.md and ALL bootstrap files listed there. External crons are auto-loaded by the daemon — do NOT call CronCreate or CronList for cron restoration.${fallbackBlock}${reminderBlock}${deliverablesBlock} Check inbox and process anything pending. Resume normal operations. Do NOT send a "back online" Telegram — a --continue reload is a silent config refresh, not a cold boot (AGENTS.md: --continue needs no user notification). Only message the user if you have a pending reply or a material status change.`;
+    return `SESSION CONTINUATION: Your runtime process was restarted in continuation mode to reload configs. Current UTC time: ${nowUtc}. Your provider-specific conversation history is preserved. Re-read AGENTS.md when present; otherwise read CLAUDE.md. Then read all bootstrap files named there. External crons are auto-loaded by the daemon — do NOT call CronCreate or CronList for cron restoration.${fallbackBlock}${reminderBlock}${deliverablesBlock} Check inbox and process anything pending. Resume normal operations. Do NOT send a "back online" Telegram — this is a silent config refresh, not a cold boot. Only message the user if you have a pending reply or a material status change.`;
   }
 
   private buildCapFallbackPromptBlock(): string {
     if (!this.capFallbackActive) return '';
-    return ' TEMPORARY RUNTIME FALLBACK: Both Claude subscriptions are capped, so the daemon started you through the ChatGPT-authenticated Codex runtime. Your identity, goals, inbox, memory, tools, and permissions are unchanged. Read AGENTS.md when present; if it is absent, read CLAUDE.md and the bootstrap files it names. Continue the highest-priority in-progress work from memory and inbox. Do not edit config.json to make Codex permanent; the daemon will return you to Claude automatically after recovery.';
+    return ' TEMPORARY RUNTIME FALLBACK: Both Claude subscriptions are capped, so the daemon started you through the ChatGPT-authenticated Codex runtime. Your identity, goals, inbox, memory, files, and approval rules are unchanged; provider-native commands may differ. Read AGENTS.md when present; if it is absent, read CLAUDE.md and the bootstrap files it names. Continue the highest-priority in-progress work from memory and inbox. While capped, do not launch Claude-only workers; work inline or coordinate persistent agents through the bus. Do not edit config.json to make Codex permanent; the daemon will return you to Claude automatically after recovery.';
+  }
+
+  private resetContextStatusForRuntime(runtime: NonNullable<AgentConfig['runtime']>): void {
+    const statusDir = join(this.env.ctxRoot, 'state', this.name);
+    try {
+      ensureDir(statusDir);
+      writeFileSync(join(statusDir, 'context_status.json'), JSON.stringify({
+        runtime,
+        used_percentage: 0,
+        exceeds_200k_tokens: false,
+        session_id: null,
+        written_at: new Date().toISOString(),
+      }));
+    } catch { /* context telemetry must never block startup */ }
   }
 
   /**

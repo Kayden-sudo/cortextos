@@ -44,6 +44,7 @@ function writeCodexContextStatus(opts: {
   const cap = opts.modelContextWindow ?? 256000;
   const usedPct = cap > 0 ? Math.min(100, (opts.totalTokens / cap) * 100) : null;
   const payload = {
+    runtime: 'codex-app-server',
     used_percentage: usedPct,
     context_window_size: cap,
     exceeds_200k_tokens: opts.totalTokens > 200000,
