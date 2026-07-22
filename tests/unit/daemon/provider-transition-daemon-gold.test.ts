@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { createHmac, randomUUID } from 'crypto';
+import type { ProviderTransitionRecord } from '../../../src/daemon/provider-transition.js';
 
 let codexExit: ((code: number, signal?: number) => void) | null = null;
 let claudeExit: ((code: number, signal?: number) => void) | null = null;
@@ -15,7 +17,7 @@ const claude = {
   spawn: vi.fn().mockResolvedValue(undefined), write: vi.fn(), getPid: vi.fn(() => 20), isAlive: vi.fn(() => true),
   getOutputBuffer: vi.fn(() => ({ isBootstrapped: () => true })),
   onExit: vi.fn((cb: typeof claudeExit) => { claudeExit = cb; }),
-  kill: vi.fn(() => { claudeExit?.(0, 0); }),
+  kill: vi.fn(() => { claudeExit?.(0, 0); }), setProviderSessionId: vi.fn(),
 };
 
 vi.mock('../../../src/pty/codex-app-server-pty.js', () => ({ CodexAppServerPTY: function () { return codex; } }));
@@ -29,12 +31,60 @@ vi.mock('../../../src/bus/reminders.js', () => ({ getOverdueReminders: () => [] 
 
 const { AgentProcess } = await import('../../../src/daemon/agent-process.js');
 const { AgentManager } = await import('../../../src/daemon/agent-manager.js');
+const { IPCServer } = await import('../../../src/daemon/ipc-server.js');
 const { ProviderTransitionCheckpoint } = await import('../../../src/daemon/provider-transition.js');
 
-function productionControl(process: InstanceType<typeof AgentProcess>) {
-  const manager = Object.create(AgentManager.prototype) as AgentManager & { agents: Map<string, { process: InstanceType<typeof AgentProcess> }> };
+function productionControl(process: InstanceType<typeof AgentProcess>, root: string) {
+  const manager = Object.create(AgentManager.prototype) as AgentManager & { agents: Map<string, { process: InstanceType<typeof AgentProcess> }>; ctxRoot: string };
   manager.agents = new Map([['nika', { process }]]);
-  return (action: string, data: Record<string, unknown>) => manager.controlProviderTransition('nika', action, data);
+  manager.ctxRoot = root;
+  const server = new IPCServer(manager);
+  return async (action: string, data: Record<string, unknown>) => {
+    let body = '';
+    const socket = { write: (chunk: string) => { body += chunk; }, end: () => undefined };
+    await (server as unknown as { handleRequest: (request: unknown, socket: unknown) => Promise<void> }).handleRequest({
+      type: 'provider-transition-control', agent: 'nika', source: 'cortextos bus provider-transition-control',
+      data: { ...data, action },
+    }, socket);
+    const response = JSON.parse(body) as { success: boolean; data?: ProviderTransitionRecord; error?: string };
+    if (!response.success || !response.data) throw new Error(response.error ?? 'provider transition IPC failed');
+    return response.data;
+  };
+}
+
+function authorityReceipt(root: string, from: string, action: string, record: { transition_id: string; revision: number }) {
+  const id = `receipt-${randomUUID()}`;
+  const text = `PROVIDER_TRANSITION_RECEIPT action=${action} transition_id=${record.transition_id} revision=${record.revision}`;
+  const key = 'test-provider-transition-signing-key';
+  mkdirSync(join(root, 'config'), { recursive: true });
+  writeFileSync(join(root, 'config/bus-signing-key'), key);
+  const sig = createHmac('sha256', key).update(`${id}:${from}:nika:${text}`).digest('hex');
+  return { id, from, to: 'nika', priority: 'urgent', timestamp: new Date().toISOString(), text, reply_to: null, sig };
+}
+
+async function prepareApproved(root: string) {
+  const workspace = join(root, 'orgs/cortex/agents/nika'); mkdirSync(workspace, { recursive: true });
+  for (const path of ['state/oauth', 'state/nika', 'logs/nika', 'inbox/nika', 'outbox/nika']) mkdirSync(join(root, path), { recursive: true });
+  writeFileSync(join(root, 'state/oauth/cap-mode'), 'both-capped');
+  writeFileSync(join(root, 'state/nika/codex-app-server-thread.json'), JSON.stringify({ thread_id: 'codex-thread' }));
+  writeFileSync(join(root, 'state/nika/context_status.json'), JSON.stringify({ session_id: 'codex-thread' }));
+  writeFileSync(join(root, 'logs/nika/codex-tokens.jsonl'), `${JSON.stringify({ session_id: 'codex-thread', turn_id: 'turn-9' })}\n`);
+  const env = { instanceId: 'test', ctxRoot: root, frameworkRoot: root, agentName: 'nika', agentDir: workspace, org: 'cortex', projectRoot: root };
+  const process = new AgentProcess('nika', env, { runtime: 'claude-code' });
+  const control = productionControl(process, root);
+  await process.start(); await process.restorePrimaryAfterCap();
+  const intent = process.readProviderTransition()!;
+  const snapshot = { inbox_cursor: '', outbox_cursor: '', cron_cursor: '', filesystem_fingerprint: '', task_fingerprint: '',
+    gate_fingerprint: '', worker_fingerprint: '', pending_inbox_ids: [], pending_outbox_ids: [], pending_cron_ids: [] };
+  const begun = await control('begin', { revision: intent.revision, receipt: authorityReceipt(root, 'nika', 'begin', intent),
+    input: { idle: true, sharedWriters: [], inFlightActions: [], materialSnapshot: snapshot } });
+  const body = `transition_id: ${begun.transition_id}\nsource_session_id: ${begun.source_session_id}\nREADY_FOR_PROVIDER_RETURN`;
+  const checkpoint = await control('checkpoint', { revision: begun.revision, receipt: authorityReceipt(root, 'nika', 'checkpoint', begun),
+    input: { markdown: body, sourceSessionId: begun.source_session_id, sourceLastCompletedTurnId: begun.source_last_completed_turn_id,
+      idle: true, lastCompletedAt: begun.requested_at, idleMarkerAt: begun.checkpoint_request_at!, sharedWriters: [], inFlightActions: [], materialSnapshot: snapshot } });
+  const approved = await control('approve', { revision: checkpoint.revision, receipt: authorityReceipt(root, 'nika', 'approve', checkpoint), hash: checkpoint.checkpoint_sha256! });
+  writeFileSync(join(root, 'state/oauth/cap-mode'), 'ok');
+  return { process, control, approved };
 }
 
 const roots: string[] = [];
@@ -44,6 +94,27 @@ afterEach(() => {
 });
 
 describe('provider transition daemon gold', () => {
+  it('verifies Codex is live after a target spawn exception before returning the failed record', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'provider-daemon-rollback-')); roots.push(root);
+    const { process, control, approved } = await prepareApproved(root);
+    claude.spawn.mockRejectedValueOnce(new Error('target boom'));
+    const failed = await control('cutover', { revision: approved.revision, hash: approved.checkpoint_sha256! });
+    expect(failed.phase).toBe('requested');
+    expect(failed.failure_reason).toContain('target start failed');
+    expect(process.getActiveRuntime()).toBe('codex-app-server');
+    expect(process.getStatus().status).toBe('running');
+    expect(codex.spawn).toHaveBeenCalledTimes(2);
+  });
+
+  it('surfaces a hard failure when target start and Codex rollback start both fail', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'provider-daemon-double-fail-')); roots.push(root);
+    const { control, approved } = await prepareApproved(root);
+    claude.spawn.mockRejectedValueOnce(new Error('target boom'));
+    codex.spawn.mockRejectedValueOnce(new Error('rollback boom'));
+    await expect(control('cutover', { revision: approved.revision, hash: approved.checkpoint_sha256! }))
+      .rejects.toThrow('Codex rollback could not be verified');
+  });
+
   it('unfreezes ordinary daemon injection after the bounded checkpoint timeout', async () => {
     const root = mkdtempSync(join(tmpdir(), 'provider-daemon-timeout-')); roots.push(root);
     const workspace = join(root, 'orgs/cortex/agents/nika'); mkdirSync(workspace, { recursive: true });
@@ -58,19 +129,26 @@ describe('provider transition daemon gold', () => {
     writeFileSync(join(root, 'logs/nika/codex-tokens.jsonl'), `${JSON.stringify({ session_id: 'codex-thread', turn_id: 'turn-9' })}\n`);
     const env = { instanceId: 'test', ctxRoot: root, frameworkRoot: root, agentName: 'nika', agentDir: workspace, org: 'cortex', projectRoot: root };
     const process = new AgentProcess('nika', env, { runtime: 'claude-code' });
-    const control = productionControl(process);
+    const control = productionControl(process, root);
     await process.start();
     await process.restorePrimaryAfterCap();
     const intent = process.readProviderTransition()!;
     const snapshot = { inbox_cursor: 'i1', outbox_cursor: 'o1', cron_cursor: 'c1', filesystem_fingerprint: 'fs1',
       task_fingerprint: 'task1', gate_fingerprint: 'closed', worker_fingerprint: 'idle',
       pending_inbox_ids: [], pending_outbox_ids: [], pending_cron_ids: [] };
-    const begun = await control('begin', { revision: intent.revision, input: {
+    await expect(control('begin', { revision: intent.revision, input: {
+      idle: true, sharedWriters: [], inFlightActions: [], materialSnapshot: snapshot,
+    } })).rejects.toThrow('signed receipt required');
+    const forged = { ...authorityReceipt(root, 'nika', 'begin', intent), sig: '00'.repeat(32) };
+    await expect(control('begin', { revision: intent.revision, receipt: forged, input: {
+      idle: true, sharedWriters: [], inFlightActions: [], materialSnapshot: snapshot,
+    } })).rejects.toThrow('signature/binding mismatch');
+    const begun = await control('begin', { revision: intent.revision, receipt: authorityReceipt(root, 'nika', 'begin', intent), input: {
       idle: true, sharedWriters: [], inFlightActions: [], materialSnapshot: snapshot,
       now: '2026-07-22T17:00:00.000Z',
     } });
     expect(process.injectMessageDetailed('ordinary while frozen').ok).toBe(false);
-    const timedOut = await control('timeout', { revision: begun.revision, now: '2026-07-22T17:05:01.000Z' });
+    const timedOut = process.pollProviderTransitionMaterialWatch()!;
     expect(timedOut.injection_frozen).toBe(false);
     expect(process.injectMessageDetailed('ordinary after timeout').ok).toBe(true);
     expect(codex.write).toHaveBeenCalledTimes(2); // one privileged checkpoint request, then ordinary work
@@ -82,8 +160,9 @@ describe('provider transition daemon gold', () => {
     const stateDir = join(root, 'state/nika'); mkdirSync(join(root, 'state/oauth'), { recursive: true });
     mkdirSync(stateDir, { recursive: true });
     mkdirSync(join(root, 'inbox/nika'), { recursive: true });
+    mkdirSync(join(root, 'inflight/nika'), { recursive: true });
     mkdirSync(join(root, 'outbox/nika'), { recursive: true });
-    writeFileSync(join(root, 'inbox/nika/in-2.json'), '{}');
+    writeFileSync(join(root, 'inflight/nika/in-2.json'), '{}');
     writeFileSync(join(root, 'outbox/nika/out-2.json'), '{}');
     writeFileSync(join(root, 'state/oauth/cap-mode'), 'both-capped');
     writeFileSync(join(stateDir, 'codex-app-server-thread.json'), JSON.stringify({ thread_id: 'codex-thread' }));
@@ -92,7 +171,7 @@ describe('provider transition daemon gold', () => {
     writeFileSync(join(root, 'logs/nika/codex-tokens.jsonl'), `${JSON.stringify({ session_id: 'codex-thread', turn_id: 'turn-9' })}\n`);
     const env = { instanceId: 'test', ctxRoot: root, frameworkRoot: root, agentName: 'nika', agentDir: workspace, org: 'cortex', projectRoot: root };
     const process = new AgentProcess('nika', env, { runtime: 'claude-code' });
-    const control = productionControl(process);
+    const control = productionControl(process, root);
     await process.start();
     expect(process.isUsingCapFallback()).toBe(true);
     await process.restorePrimaryAfterCap();
@@ -104,30 +183,52 @@ describe('provider transition daemon gold', () => {
       task_fingerprint: 'task1', gate_fingerprint: 'all-product-gates-closed', worker_fingerprint: 'writers-clean',
       pending_inbox_ids: ['in-2'], pending_outbox_ids: ['out-2'], pending_cron_ids: ['cron-2'] };
     const sharedWriters = [{ agent: 'pe', worktree: '/repo', state: 'clean_paused' as const }];
-    const begun = await control('begin', { revision: intent.revision, input: { idle: true,
+    const begun = await control('begin', { revision: intent.revision, receipt: authorityReceipt(root, 'nika', 'begin', intent), input: { idle: true,
       sharedWriters, inFlightActions: [], materialSnapshot: snapshot } });
     expect(begun.material_snapshot?.pending_inbox_ids).toEqual(['in-2.json']);
     expect(begun.material_snapshot?.pending_outbox_ids).toEqual(['out-2.json']);
     expect(codex.write).toHaveBeenCalledTimes(1);
     const body = `transition_id: ${begun.transition_id}\nsource_session_id: ${begun.source_session_id}\nopen request: exact\nproduct gates: closed\nREADY_FOR_PROVIDER_RETURN`;
-    const checkpoint = await control('checkpoint', { revision: begun.revision, input: { markdown: body,
+    const checkpoint = await control('checkpoint', { revision: begun.revision,
+      receipt: authorityReceipt(root, 'nika', 'checkpoint', begun), input: { markdown: body,
       sourceSessionId: begun.source_session_id, sourceLastCompletedTurnId: begun.source_last_completed_turn_id,
       idle: true, lastCompletedAt: begun.requested_at, idleMarkerAt: begun.checkpoint_request_at!,
       sharedWriters: begun.shared_writers, inFlightActions: [], materialSnapshot: snapshot } });
-    const approved = await control('approve', { revision: checkpoint.revision, actor: 'nika', hash: checkpoint.checkpoint_sha256! });
+    await expect(control('approve', { revision: checkpoint.revision, actor: 'nika', hash: checkpoint.checkpoint_sha256! }))
+      .rejects.toThrow('signed receipt required');
+    await expect(control('approve', { revision: checkpoint.revision,
+      receipt: authorityReceipt(root, 'sam', 'approve', checkpoint), actor: 'nika', hash: checkpoint.checkpoint_sha256! }))
+      .rejects.toThrow('authority mismatch');
+    const approveReceipt = authorityReceipt(root, 'nika', 'approve', checkpoint);
+    const approved = await control('approve', { revision: checkpoint.revision,
+      receipt: approveReceipt, actor: 'nika', hash: checkpoint.checkpoint_sha256! });
+    await expect(control('approve', { revision: checkpoint.revision, receipt: approveReceipt,
+      actor: 'nika', hash: checkpoint.checkpoint_sha256! })).rejects.toThrow('already consumed');
 
     writeFileSync(join(root, 'state/oauth/cap-mode'), 'ok');
     const started = await control('cutover', { revision: approved.revision, hash: approved.checkpoint_sha256! });
     expect(process.getActiveRuntime()).toBe('claude-code');
     expect(claude.spawn).toHaveBeenCalledTimes(1);
+    expect(claude.setProviderSessionId).toHaveBeenCalledWith(started.target_session_id!);
     const prompt = String(claude.spawn.mock.calls[0][1]);
     expect(prompt.indexOf('PROVIDER TRANSITION:')).toBeLessThan(prompt.indexOf('You are starting'));
-    expect(prompt).toContain(started.target_session_id!);
+    expect(claude.write).toHaveBeenCalledWith(expect.stringContaining(started.target_session_id!));
 
-    const ready = await control('target-ready', { revision: started.revision, target_session_id: started.target_session_id!, runtime: 'claude-code', hash: started.checkpoint_sha256! });
-    const verified = await control('restore-verified', { revision: ready.revision, actor: 'nika', hash: ready.checkpoint_sha256! });
-    const reconciled = await control('reconcile-queues', { revision: verified.revision, actor: 'nika', snapshot });
-    const released = await control('release', { revision: reconciled.revision, actor: 'sam', hash: reconciled.checkpoint_sha256! });
+    const ready = await control('target-ready', { revision: started.revision,
+      receipt: authorityReceipt(root, 'nika', 'target-ready', started), target_session_id: started.target_session_id!, runtime: 'claude-code', hash: started.checkpoint_sha256! });
+    const verified = await control('restore-verified', { revision: ready.revision,
+      receipt: authorityReceipt(root, 'nika', 'restore-verified', ready), actor: 'nika', hash: ready.checkpoint_sha256! });
+    const reconcileReceipt = authorityReceipt(root, 'nika', 'reconcile-queues', verified);
+    writeFileSync(join(root, 'inbox/nika/in-2.json'), '{}');
+    await expect(control('reconcile-queues', { revision: verified.revision,
+      receipt: reconcileReceipt, actor: 'nika', snapshot })).rejects.toThrow('duplicated across queues');
+    unlinkSync(join(root, 'inbox/nika/in-2.json'));
+    const reconciled = await control('reconcile-queues', { revision: verified.revision,
+      receipt: reconcileReceipt, actor: 'nika', snapshot });
+    expect(existsSync(join(root, 'inbox/nika/in-2.json'))).toBe(true);
+    expect(existsSync(join(root, 'inflight/nika/in-2.json'))).toBe(false);
+    const released = await control('release', { revision: reconciled.revision,
+      receipt: authorityReceipt(root, 'sam', 'release', reconciled), actor: 'sam', hash: reconciled.checkpoint_sha256! });
     expect(released.phase).toBe('released');
     expect(released.injection_frozen).toBe(false);
     expect(released.receipts.map(r => r.kind)).toEqual([

@@ -29,6 +29,12 @@ type SpawnFn = (file: string, args: string[], options: IPtySpawnOptions) => IPty
  * Replaces the tmux session management in agent-wrapper.sh.
  */
 export class AgentPTY {
+  private providerSessionId: string | null = null;
+
+  /** Bind a fresh provider-transition process to an exact Claude session UUID. */
+  setProviderSessionId(sessionId: string): void {
+    this.providerSessionId = sessionId;
+  }
   private pty: IPty | null = null;
   private _alive = false;
   private outputBuffer: OutputBuffer;
@@ -285,6 +291,8 @@ export class AgentPTY {
 
     if (mode === 'continue') {
       args.push('--continue');
+    } else if (this.providerSessionId) {
+      args.push('--session-id', this.providerSessionId);
     }
 
     // Skip Claude Code's permission system by default (back-compat: agents have

@@ -347,6 +347,13 @@ export class ProviderTransitionCheckpoint {
     return next;
   }
 
+  assertCutoverReady(expectedRevision: number, hash: string): ProviderTransitionRecord {
+    const record = this.expect('source_checkpointed', expectedRevision);
+    this.requireReceipt(record, 'APPROVE_PROVIDER_RETURN');
+    this.assertHash(record, hash);
+    return record;
+  }
+
   targetReady(expectedRevision: number, actorSessionId: string, runtime: string, hash: string): ProviderTransitionRecord {
     const record = this.expect('target_started', expectedRevision);
     this.assertHash(record, hash);
@@ -379,13 +386,17 @@ export class ProviderTransitionCheckpoint {
   reconcileDurableQueues(expectedRevision: number, actor: string, snapshot: MaterialSnapshot): ProviderTransitionRecord {
     const record = this.expect('restore_verified', expectedRevision);
     if (actor !== this.agent) throw new Error('queue reconciliation is owned by the restored agent runtime');
-    if (!record.material_snapshot || stableSnapshot(record.material_snapshot) !== stableSnapshot(snapshot)) {
+    if (!record.material_snapshot
+      || JSON.stringify(record.material_snapshot.pending_inbox_ids) !== JSON.stringify(snapshot.pending_inbox_ids)
+      || JSON.stringify(record.material_snapshot.pending_outbox_ids) !== JSON.stringify(snapshot.pending_outbox_ids)
+      || JSON.stringify(record.material_snapshot.pending_cron_ids) !== JSON.stringify(snapshot.pending_cron_ids)) {
       throw new Error('durable queue snapshot mismatch');
     }
     if (record.queue_reconciled_at) throw new Error('durable queue reconciliation is non-replayable');
     const next = this.advance(record, 'restore_verified', {
       queue_reconciled_at: new Date().toISOString(),
       queue_reconciliation_hash: stableSnapshot(snapshot),
+      material_snapshot: snapshot,
     });
     this.atomicRecord(next);
     return next;

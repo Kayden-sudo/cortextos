@@ -1,6 +1,7 @@
-import { readdirSync, readFileSync, existsSync, mkdirSync, writeFileSync, unlinkSync } from 'fs';
+import { closeSync, constants, readdirSync, readFileSync, existsSync, mkdirSync, openSync, writeFileSync, unlinkSync } from 'fs';
+import { createHmac, timingSafeEqual } from 'crypto';
 import { join, relative } from 'path';
-import type { AgentConfig, AgentStatus, CtxEnv, BusPaths, WorkerStatus, TelegramMessage } from '../types/index.js';
+import type { AgentConfig, AgentStatus, CtxEnv, BusPaths, WorkerStatus, TelegramMessage, InboxMessage } from '../types/index.js';
 import { AgentProcess } from './agent-process.js';
 import { WorkerProcess } from './worker-process.js';
 import { FastChecker } from './fast-checker.js';
@@ -1458,31 +1459,86 @@ export class AgentManager {
     if (!Number.isInteger(revision) || revision < 1) throw new Error('valid transition revision required');
     switch (action) {
       case 'begin': {
+        const consume = this.authorizeProviderTransitionReceipt(agentName, action, revision, data, agentName);
         const input = data.input as unknown as QuiescenceInput;
-        return entry.process.beginProviderTransitionCheckpoint(revision, {
+        const result = entry.process.beginProviderTransitionCheckpoint(revision, {
           ...input, materialSnapshot: entry.process.captureProviderTransitionMaterialSnapshot(input.sharedWriters),
         });
+        consume(); return result;
       }
       case 'checkpoint': {
+        const consume = this.authorizeProviderTransitionReceipt(agentName, action, revision, data, agentName);
         const input = data.input as unknown as CheckpointInput;
-        return entry.process.checkpointProviderTransition(revision, {
+        const result = entry.process.checkpointProviderTransition(revision, {
           ...input, materialSnapshot: entry.process.captureProviderTransitionMaterialSnapshot(input.sharedWriters),
         });
+        consume(); return result;
       }
-      case 'approve': return entry.process.approveProviderTransition(revision, String(data.actor), String(data.hash));
+      case 'approve': {
+        const consume = this.authorizeProviderTransitionReceipt(agentName, action, revision, data, 'nika');
+        const result = entry.process.approveProviderTransition(revision, 'nika', String(data.hash));
+        consume(); return result;
+      }
       case 'cutover': return entry.process.cutoverProviderTransition(revision, String(data.hash));
-      case 'target-ready': return entry.process.targetReadyProviderTransition(revision, String(data.target_session_id), String(data.runtime), String(data.hash));
-      case 'restore-verified': return entry.process.restoreVerifiedProviderTransition(revision, String(data.actor), String(data.hash));
-      case 'reconcile-queues': return entry.process.reconcileProviderTransitionQueues(
-        revision, String(data.actor), entry.process.captureProviderTransitionMaterialSnapshot(),
-      );
-      case 'release': return entry.process.releaseProviderTransition(revision, String(data.actor), String(data.hash));
+      case 'target-ready': {
+        const consume = this.authorizeProviderTransitionReceipt(agentName, action, revision, data, agentName);
+        const result = entry.process.targetReadyProviderTransition(revision, String(data.target_session_id), String(data.runtime), String(data.hash));
+        consume(); return result;
+      }
+      case 'restore-verified': {
+        const consume = this.authorizeProviderTransitionReceipt(agentName, action, revision, data, 'nika');
+        const result = entry.process.restoreVerifiedProviderTransition(revision, 'nika', String(data.hash));
+        consume(); return result;
+      }
+      case 'reconcile-queues': {
+        const consume = this.authorizeProviderTransitionReceipt(agentName, action, revision, data, agentName);
+        const result = entry.process.reconcileProviderTransitionQueues(
+          revision, agentName, entry.process.captureProviderTransitionMaterialSnapshot(),
+        );
+        consume(); return result;
+      }
+      case 'release': {
+        const consume = this.authorizeProviderTransitionReceipt(agentName, action, revision, data, 'sam');
+        const result = entry.process.releaseProviderTransition(revision, 'sam', String(data.hash));
+        consume(); return result;
+      }
       case 'timeout': return entry.process.timeoutProviderTransitionCheckpoint(revision, data.now == null ? undefined : String(data.now));
       case 'material-check':
         entry.process.validateProviderTransitionMaterial(revision, entry.process.captureProviderTransitionMaterialSnapshot());
         return entry.process.readProviderTransition()!;
       default: throw new Error(`unsupported provider transition action: ${action}`);
     }
+  }
+
+  /** Authenticate authority edges with a signed, durable, one-shot bus receipt. */
+  private authorizeProviderTransitionReceipt(agentName: string, action: string, revision: number,
+    data: Record<string, unknown>, expectedFrom: string): () => void {
+    const supplied = data.receipt as InboxMessage | undefined;
+    const receiptId = String(supplied?.id ?? '');
+    if (!receiptId) throw new Error(`signed receipt required for provider transition ${action}`);
+    const record = this.agents.get(agentName)?.process.readProviderTransition();
+    if (!record) throw new Error('provider transition record missing');
+    const receipt: InboxMessage | null = supplied ?? null;
+    if (!receipt || receipt.from !== expectedFrom || receipt.to !== agentName || !receipt.sig) {
+      throw new Error(`provider transition ${action} receipt authority mismatch`);
+    }
+    const key = readFileSync(join(this.ctxRoot, 'config', 'bus-signing-key'), 'utf8').trim();
+    const expected = createHmac('sha256', key)
+      .update(`${receipt.id}:${receipt.from}:${receipt.to}:${receipt.text}`).digest('hex');
+    let valid = false;
+    try { valid = timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(receipt.sig, 'hex')); } catch { /* invalid */ }
+    const binding = `action=${action} transition_id=${record.transition_id} revision=${revision}`;
+    if (!valid || !receipt.text.includes('PROVIDER_TRANSITION_RECEIPT') || !receipt.text.includes(binding)) {
+      throw new Error(`provider transition ${action} receipt signature/binding mismatch`);
+    }
+    const usedDir = join(this.ctxRoot, 'state', agentName, 'provider-transition-receipts');
+    const marker = join(usedDir, receipt.id);
+    if (existsSync(marker)) throw new Error(`provider transition receipt already consumed: ${receipt.id}`);
+    return () => {
+      mkdirSync(usedDir, { recursive: true });
+      const fd = openSync(marker, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o400);
+      try { writeFileSync(fd, `${action} ${record.transition_id} ${revision}\n`); } finally { closeSync(fd); }
+    };
   }
 
   /**

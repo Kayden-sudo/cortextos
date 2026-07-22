@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'fs';
+import { appendFileSync, existsSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'fs';
 import { join, sep } from 'path';
 import { homedir } from 'os';
 import { createHash, randomUUID } from 'crypto';
@@ -30,6 +30,7 @@ export class AgentProcess {
   private activeModel: string | undefined;
   private capFallbackActive: boolean = false;
   private providerRollbackToCodex: boolean = false;
+  private providerTargetIdentity: string | null = null;
   private pty: AgentPTY | CodexAppServerPTY | null = null;
   private sessionTimer: ReturnType<typeof setTimeout> | null = null;
   private crashCount: number = 0;
@@ -131,7 +132,7 @@ export class AgentProcess {
     }
 
     // Determine start mode using the selected runtime's own continuity store.
-    const mode = this.shouldContinue(this.activeRuntime) ? 'continue' : 'fresh';
+    const mode = this.providerTargetIdentity ? 'fresh' : (this.shouldContinue(this.activeRuntime) ? 'continue' : 'fresh');
     const prompt = mode === 'fresh'
       ? this.buildStartupPrompt()
       : this.buildContinuePrompt();
@@ -160,6 +161,9 @@ export class AgentProcess {
       : this.activeRuntime === 'codex-app-server'
         ? new CodexAppServerPTY(this.env, runtimeSelection.config, logPath)
         : new AgentPTY(this.env, runtimeSelection.config, logPath);
+    if (this.providerTargetIdentity && this.activeRuntime === 'claude-code') {
+      (this.pty as AgentPTY).setProviderSessionId(this.providerTargetIdentity);
+    }
 
     // Issue #330: re-wire the Telegram handle on every start() (session refresh
     // creates a fresh CodexAppServerPTY). Only CodexAppServerPTY uses this — Claude / Hermes
@@ -744,25 +748,46 @@ export class AgentProcess {
 
   async cutoverProviderTransition(expectedRevision: number, hash: string): Promise<ProviderTransitionRecord> {
     const machine = this.providerTransition();
-    const targetSessionId = `provider-target-${randomUUID()}`;
-    const starting = machine.targetStarted(expectedRevision, hash, targetSessionId);
-    await this.stop();
-    this.status = 'stopped';
-    this.providerRollbackToCodex = false;
-    await this.start();
-    const startedStatus = this.getStatus().status;
-    if (startedStatus !== 'running' || this.activeRuntime !== starting.to_runtime) {
-      const failed = machine.failTarget(starting.revision, `target start failed (${startedStatus}/${this.activeRuntime})`);
-      if (this.pty) await this.stop();
+    const approved = machine.assertCutoverReady(expectedRevision, hash);
+    try {
+      await this.stop();
+      this.status = 'stopped';
+      this.providerRollbackToCodex = false;
+      this.providerTargetIdentity = randomUUID();
+      await this.start();
+      const startedStatus = this.getStatus().status;
+      if (startedStatus !== 'running' || this.activeRuntime !== approved.to_runtime || !this.pty?.getPid()) {
+        throw new Error(`target start failed (${startedStatus}/${this.activeRuntime})`);
+      }
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      const failed = machine.failTarget(approved.revision, reason);
+      try {
+        if (this.pty) await this.stop();
+      } catch { /* continue into authoritative rollback start */ }
       this.status = 'stopped';
       this.providerRollbackToCodex = true;
-      await this.start();
+      this.providerTargetIdentity = null;
+      try { await this.start(); } catch { /* verified below */ }
+      if (this.getStatus().status !== 'running' || this.activeRuntime !== 'codex-app-server' || !this.pty?.isAlive()) {
+        throw new Error(`provider cutover failed and Codex rollback could not be verified: ${reason}`);
+      }
       return failed;
     }
-    return starting;
+    const started = machine.targetStarted(approved.revision, hash, this.providerTargetIdentity);
+    // The provider process identity is knowable only after spawn. Deliver it
+    // over the daemon-owned control lane so the live target can bind its
+    // RESTORE_READY receipt to its actual PID/lifecycle rather than a nonce.
+    injectMessage((data) => this.pty?.write(data),
+      `PROVIDER TARGET SESSION ${this.providerTargetIdentity}; RESTORE_READY must echo this exact Claude --session-id and checkpoint ${hash}.`);
+    return started;
   }
 
   targetReadyProviderTransition(expectedRevision: number, targetSessionId: string, runtime: string, hash: string): ProviderTransitionRecord {
+    if (!this.providerTargetIdentity || targetSessionId !== this.providerTargetIdentity
+      || runtime !== this.activeRuntime || this.status !== 'running' || !this.pty?.isAlive()) {
+      throw new Error('target receipt is not bound to the live spawned provider process');
+    }
     return this.providerTransition().targetReady(expectedRevision, targetSessionId, runtime, hash);
   }
 
@@ -771,12 +796,26 @@ export class AgentProcess {
   }
 
   reconcileProviderTransitionQueues(expectedRevision: number, actor: string, snapshot: MaterialSnapshot): ProviderTransitionRecord {
-    return this.providerTransition().reconcileDurableQueues(expectedRevision, actor, snapshot);
+    const record = this.readProviderTransition();
+    if (!record?.material_snapshot) throw new Error('provider transition has no durable queue snapshot');
+    const inbox = join(this.env.ctxRoot, 'inbox', this.name);
+    const inflight = join(this.env.ctxRoot, 'inflight', this.name);
+    const processed = join(this.env.ctxRoot, 'processed', this.name);
+    ensureDir(inbox); ensureDir(inflight); ensureDir(processed);
+    for (const file of record.material_snapshot.pending_inbox_ids) {
+      const locations = [inbox, inflight, processed].filter(dir => existsSync(join(dir, file)));
+      if (locations.length === 0) throw new Error(`durable inbox item disappeared: ${file}`);
+      if (locations.length > 1) throw new Error(`durable inbox item duplicated across queues: ${file}`);
+      if (locations[0] === inflight) renameSync(join(inflight, file), join(inbox, file));
+    }
+    const current = this.captureProviderTransitionMaterialSnapshot(record.shared_writers);
+    return this.providerTransition().reconcileDurableQueues(expectedRevision, actor, current);
   }
 
   releaseProviderTransition(expectedRevision: number, actor: string, hash: string): ProviderTransitionRecord {
     const released = this.providerTransition().release(expectedRevision, actor, hash);
     this.providerRollbackToCodex = false;
+    this.providerTargetIdentity = null;
     return released;
   }
 
@@ -787,6 +826,7 @@ export class AgentProcess {
   /** Capture transition material from daemon-owned durable paths, never from an operator assertion. */
   captureProviderTransitionMaterialSnapshot(sharedWriters = this.readProviderTransition()?.shared_writers ?? []): MaterialSnapshot {
     const inboxPath = join(this.env.ctxRoot, 'inbox', this.name);
+    const inflightPath = join(this.env.ctxRoot, 'inflight', this.name);
     const outboxPath = join(this.env.ctxRoot, 'outbox', this.name);
     const cronPath = join(this.env.ctxRoot, 'state', this.name, 'crons.json');
     const taskPath = join(this.env.ctxRoot, 'orgs', this.env.org, 'tasks');
@@ -797,7 +837,7 @@ export class AgentProcess {
     const fingerprint = (path: string): string => existsSync(path)
       ? ProviderTransitionCheckpoint.fingerprintPath(path)
       : createHash('sha256').update(`missing:${path}`).digest('hex');
-    const inboxIds = ids(inboxPath);
+    const inboxIds = [...new Set([...ids(inboxPath), ...ids(inflightPath)])].sort();
     const outboxIds = ids(outboxPath);
     const cronIds: string[] = [];
     try {
@@ -806,7 +846,7 @@ export class AgentProcess {
       for (const cron of crons) if (cron.enabled !== false && typeof cron.name === 'string') cronIds.push(cron.name);
       cronIds.sort();
     } catch { /* missing/corrupt cron state is represented by its fingerprint */ }
-    const watchedPaths = [inboxPath, outboxPath, cronPath, taskPath, gatePath].filter(existsSync);
+    const watchedPaths = [inboxPath, inflightPath, outboxPath, cronPath, taskPath, gatePath].filter(existsSync);
     const fp = (values: string[]): string => createHash('sha256').update(JSON.stringify(values)).digest('hex');
     return {
       inbox_cursor: fp(inboxIds),
@@ -828,7 +868,13 @@ export class AgentProcess {
   }
 
   pollProviderTransitionMaterialWatch(): ProviderTransitionRecord | null {
-    return this.providerTransition().pollMaterialWatch();
+    const machine = this.providerTransition();
+    const record = machine.pollMaterialWatch();
+    if (record?.phase === 'requested' && record.injection_frozen && record.checkpoint_deadline_at
+      && Date.now() > Date.parse(record.checkpoint_deadline_at)) {
+      return machine.timeoutCheckpoint(record.revision);
+    }
+    return record;
   }
 
   private handleExit(exitCode: number): void {

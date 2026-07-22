@@ -33,6 +33,15 @@ function argsFor(config: any): string[] {
 }
 
 describe('AgentPTY --dangerously-skip-permissions toggle', () => {
+  it('binds a provider target to the exact fresh Claude session id', () => {
+    const pty = new AgentPTY(mockEnv, {});
+    pty.setProviderSessionId('11111111-1111-4111-8111-111111111111');
+    const args = (pty as unknown as { buildClaudeArgs(m: 'fresh' | 'continue', p: string): string[] })
+      .buildClaudeArgs('fresh', 'PROMPT');
+    expect(args).toContain('--session-id');
+    expect(args).toContain('11111111-1111-4111-8111-111111111111');
+  });
+
   it('includes the flag by default (back-compat: skip stays ON)', () => {
     expect(argsFor({})).toContain('--dangerously-skip-permissions');
   });
