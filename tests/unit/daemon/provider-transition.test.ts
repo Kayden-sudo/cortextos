@@ -25,9 +25,9 @@ function setup() {
     now: '2026-07-22T17:00:00.000Z',
   })!;
   const snapshot: MaterialSnapshot = {
-    inbox_cursor: 'inbox:4', cron_cursor: 'cron:2', filesystem_fingerprint: 'fs-a',
+    inbox_cursor: 'inbox:4', outbox_cursor: 'outbox:3', cron_cursor: 'cron:2', filesystem_fingerprint: 'fs-a',
     task_fingerprint: 'task-a', gate_fingerprint: 'gate-closed', worker_fingerprint: 'workers-idle',
-    pending_inbox_ids: ['msg-5'], pending_cron_ids: ['cron-3'],
+    pending_inbox_ids: ['msg-5'], pending_outbox_ids: ['reply-4'], pending_cron_ids: ['cron-3'],
   };
   const input: CheckpointInput = {
     markdown: `# Provider checkpoint\ntransition_id: ${requested.transition_id}\nsource_session_id: codex-session-1\nopen_request: verbatim request\nnext_action: verify dark patch\nmodified_file: src/x.ts\ntool_result: /tmp/result#sha256\nproduct_gates: all closed\nREADY_FOR_PROVIDER_RETURN`,
@@ -112,6 +112,7 @@ describe('provider-transition protocol tests 1-22', () => {
   it('9 snapshots inbox and cron durable cursors without consuming IDs', () => {
     const x = checkpointed();
     expect(x.checkpoint.material_snapshot?.pending_inbox_ids).toEqual(['msg-5']);
+    expect(x.checkpoint.material_snapshot?.pending_outbox_ids).toEqual(['reply-4']);
     expect(x.checkpoint.material_snapshot?.pending_cron_ids).toEqual(['cron-3']);
   });
 
@@ -175,7 +176,9 @@ describe('provider-transition protocol tests 1-22', () => {
     const verified = x.machine.restoreVerified(ready.revision, 'nika', ready.checkpoint_sha256!);
     expect(verified.phase).toBe('restore_verified');
     expect(() => x.machine.release(verified.revision, 'nika', verified.checkpoint_sha256!)).toThrow('owned by sam');
-    const released = x.machine.release(verified.revision, 'sam', verified.checkpoint_sha256!);
+    expect(() => x.machine.release(verified.revision, 'sam', verified.checkpoint_sha256!)).toThrow('not been reconciled');
+    const reconciled = x.machine.reconcileDurableQueues(verified.revision, 'nika', x.snapshot);
+    const released = x.machine.release(reconciled.revision, 'sam', reconciled.checkpoint_sha256!);
     expect(released.phase).toBe('released');
     expect(released.injection_frozen).toBe(false);
   });
@@ -200,7 +203,9 @@ describe('provider-transition protocol tests 1-22', () => {
     expect(ready.phase).toBe('target_ready');
     const verified = x.machine.restoreVerified(ready.revision, 'nika', ready.checkpoint_sha256!);
     expect(verified.phase).toBe('restore_verified');
-    const released = x.machine.release(verified.revision, 'sam', verified.checkpoint_sha256!);
+    const reconciled = x.machine.reconcileDurableQueues(verified.revision, 'nika', x.snapshot);
+    expect(() => x.machine.reconcileDurableQueues(reconciled.revision, 'nika', x.snapshot)).toThrow('non-replayable');
+    const released = x.machine.release(reconciled.revision, 'sam', reconciled.checkpoint_sha256!);
     expect(released.phase).toBe('released');
     expect(released.receipts.map(r => r.kind)).toEqual(['READY_FOR_PROVIDER_RETURN', 'APPROVE_PROVIDER_RETURN', 'RESTORE_READY', 'RESTORE_VERIFIED', 'PROVIDER_RESTORE_RELEASED']);
     expect(() => x.machine.release(released.revision, 'sam', released.checkpoint_sha256!)).toThrow('CAS mismatch');
@@ -232,9 +237,11 @@ describe('23 gold Nika acceptance suite', () => {
     expect(ready.injection_frozen).toBe(true);
     const verified = x.machine.restoreVerified(ready.revision, 'nika', ready.checkpoint_sha256!);
     expect(verified.injection_frozen).toBe(true);
-    const released = x.machine.release(verified.revision, 'sam', verified.checkpoint_sha256!);
+    const reconciled = x.machine.reconcileDurableQueues(verified.revision, 'nika', x.snapshot);
+    const released = x.machine.release(reconciled.revision, 'sam', reconciled.checkpoint_sha256!);
     expect(released.injection_frozen).toBe(false);
     expect(released.material_snapshot?.pending_inbox_ids).toEqual(['msg-5']);
+    expect(released.material_snapshot?.pending_outbox_ids).toEqual(['reply-4']);
     expect(released.material_snapshot?.pending_cron_ids).toEqual(['cron-3']);
     expect(released.receipts).toHaveLength(5);
   });

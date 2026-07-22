@@ -8,6 +8,7 @@ const mockCodexAppServerPty = {
   write: vi.fn(),
   getPid: vi.fn().mockReturnValue(24680),
   isAlive: vi.fn().mockReturnValue(true),
+  isIdle: vi.fn().mockReturnValue(true),
   onExit: vi.fn().mockImplementation((cb: (exitCode: number, signal?: number) => void) => {
     capturedOnExit = cb;
   }),
@@ -108,6 +109,7 @@ beforeEach(() => {
     pty.write.mockClear();
     pty.getPid.mockClear();
     pty.isAlive.mockReset().mockReturnValue(true);
+    pty.isIdle.mockReset().mockReturnValue(true);
     pty.onExit.mockClear();
     pty.getOutputBuffer.mockClear();
   }
@@ -173,6 +175,21 @@ describe('AgentProcess codex-app-server runtime', () => {
     expect(ap.isUsingCapFallback()).toBe(true);
     expect(mockTransitionRequest).toHaveBeenCalledWith(expect.objectContaining({ authoritativeProbe: true }));
   }, 10000);
+
+  it('does not create transition intent before the current Codex turn and queue are idle', async () => {
+    const capPath = '/tmp/test-ctx/state/oauth/cap-mode';
+    fsMocks.existsSync.mockImplementation((path: string) => path === capPath);
+    fsMocks.readFileSync.mockImplementation((path: string) => path === capPath ? 'both-capped' : '');
+    const ap = new AgentProcess('claude-agent', mockEnv, { runtime: 'claude-code' });
+    await ap.start();
+    mockCodexAppServerPty.isIdle.mockReturnValue(false);
+    mockTransitionRequest.mockClear();
+
+    await ap.restorePrimaryAfterCap();
+
+    expect(mockTransitionRequest).not.toHaveBeenCalled();
+    expect(ap.isUsingCapFallback()).toBe(true);
+  });
 
   it('wires Telegram handle to CodexAppServerPTY before start', async () => {
     const ap = new AgentProcess('codex-app-agent', mockEnv, { runtime: 'codex-app-server' });

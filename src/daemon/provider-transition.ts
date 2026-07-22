@@ -51,12 +51,14 @@ export interface SharedWriter {
 
 export interface MaterialSnapshot {
   inbox_cursor: string;
+  outbox_cursor: string;
   cron_cursor: string;
   filesystem_fingerprint: string;
   task_fingerprint: string;
   gate_fingerprint: string;
   worker_fingerprint: string;
   pending_inbox_ids: string[];
+  pending_outbox_ids: string[];
   pending_cron_ids: string[];
 }
 
@@ -80,6 +82,8 @@ export interface ProviderTransitionRecord {
   target_ack_at: string | null;
   nika_restore_verified_at: string | null;
   sam_release_at: string | null;
+  queue_reconciled_at: string | null;
+  queue_reconciliation_hash: string | null;
   invalidated_at: string | null;
   invalidation_reason: string | null;
   failure_reason: string | null;
@@ -169,6 +173,8 @@ export class ProviderTransitionCheckpoint {
       target_ack_at: null,
       nika_restore_verified_at: null,
       sam_release_at: null,
+      queue_reconciled_at: null,
+      queue_reconciliation_hash: null,
       invalidated_at: null,
       invalidation_reason: null,
       failure_reason: null,
@@ -272,10 +278,28 @@ export class ProviderTransitionCheckpoint {
     const record = this.expect('restore_verified', expectedRevision);
     if (actor !== 'sam') throw new Error('provider restore release is owned by sam');
     this.assertHash(record, hash);
+    if (!record.queue_reconciled_at || !record.queue_reconciliation_hash) {
+      throw new Error('durable queues have not been reconciled exactly once');
+    }
     return this.addReceipt(record, 'PROVIDER_RESTORE_RELEASED', actor, {
       sam_release_at: new Date().toISOString(),
       injection_frozen: false,
     }, 'released');
+  }
+
+  reconcileDurableQueues(expectedRevision: number, actor: string, snapshot: MaterialSnapshot): ProviderTransitionRecord {
+    const record = this.expect('restore_verified', expectedRevision);
+    if (actor !== this.agent) throw new Error('queue reconciliation is owned by the restored agent runtime');
+    if (!record.material_snapshot || stableSnapshot(record.material_snapshot) !== stableSnapshot(snapshot)) {
+      throw new Error('durable queue snapshot mismatch');
+    }
+    if (record.queue_reconciled_at) throw new Error('durable queue reconciliation is non-replayable');
+    const next = this.advance(record, 'restore_verified', {
+      queue_reconciled_at: new Date().toISOString(),
+      queue_reconciliation_hash: stableSnapshot(snapshot),
+    });
+    this.atomicRecord(next);
+    return next;
   }
 
   invalidate(expectedRevision: number, reason: string): ProviderTransitionRecord {
@@ -296,6 +320,8 @@ export class ProviderTransitionCheckpoint {
       target_ack_at: null,
       nika_restore_verified_at: null,
       sam_release_at: null,
+      queue_reconciled_at: null,
+      queue_reconciliation_hash: null,
       invalidated_at: now,
       invalidation_reason: reason,
       failure_reason: null,

@@ -139,6 +139,11 @@ export class CodexAppServerPTY {
     this._outputBuffer = new OutputBuffer(1000, logPath, BOOTSTRAP_PATTERN);
   }
 
+  /** True only after turn/completed and after the local turn queue is fully drained. */
+  isIdle(): boolean {
+    return this._alive && !this._executing && this._turnQueue.length === 0 && this._turnCompletion === null;
+  }
+
   async spawn(mode: 'fresh' | 'continue', prompt: string): Promise<void> {
     if (this._alive) {
       throw new Error('CodexAppServerPTY already spawned. Kill first.');

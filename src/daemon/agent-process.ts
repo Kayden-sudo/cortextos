@@ -693,6 +693,10 @@ export class AgentProcess {
    */
   async restorePrimaryAfterCap(): Promise<void> {
     if (!this.capFallbackActive) return;
+    if (this.activeRuntime !== 'codex-app-server' || !(this.pty as CodexAppServerPTY | null)?.isIdle()) {
+      this.log('CAP_RECOVERY_DEFERRED: source turn/inbox processing is not completed and idle; keeping Codex live.');
+      return;
+    }
     const ids = this.readCodexContinuityIds();
     const transition = this.providerTransition().request({
       // This entry point is called only after AgentManager's authoritative
