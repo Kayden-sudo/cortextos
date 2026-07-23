@@ -9,6 +9,7 @@ export interface Experiment {
   id: string;
   agent: string;
   metric: string;
+  cycle: string;
   hypothesis: string;
   surface: string;
   direction: 'higher' | 'lower';
@@ -28,6 +29,7 @@ export interface Experiment {
 }
 
 export interface ExperimentCreateOptions {
+  cycle?: string;
   surface?: string;
   direction?: 'higher' | 'lower';
   window?: string;
@@ -159,12 +161,13 @@ export function createExperiment(
   const rand = randomString(5);
   const id = `exp_${epoch}_${rand}`;
 
-  const cycleDefaults = findCycleDefaults(agentDir, agentName, metric);
+  const cycleDefaults = findCycleDefaults(agentDir, agentName, metric, options?.cycle);
 
   const experiment: Experiment = {
     id,
     agent: agentName,
     metric,
+    cycle: options?.cycle ?? cycleDefaults.cycle ?? metric,
     hypothesis,
     surface: options?.surface ?? cycleDefaults.surface ?? '',
     direction: options?.direction ?? cycleDefaults.direction ?? 'higher',
@@ -199,14 +202,16 @@ function findCycleDefaults(
   agentDir: string,
   agentName: string,
   metric: string,
-): Partial<Pick<ExperimentCreateOptions, 'surface' | 'direction' | 'window' | 'measurement'>> {
+  cycleName?: string,
+): Partial<Pick<ExperimentCreateOptions, 'cycle' | 'surface' | 'direction' | 'window' | 'measurement'>> {
   try {
     const config = loadConfig(agentDir);
     const cycle = config.cycles?.find(
-      (c) => c.metric === metric && c.agent === agentName,
+      (c) => c.agent === agentName && (cycleName ? c.name === cycleName : c.metric === metric),
     );
     if (!cycle) return {};
     return {
+      cycle: cycle.name,
       surface: cycle.surface || undefined,
       direction: cycle.direction || undefined,
       window: cycle.window || undefined,
@@ -215,6 +220,23 @@ function findCycleDefaults(
   } catch {
     return {};
   }
+}
+
+function activeExperimentPath(agentDir: string, experiment: Experiment): string {
+  let configuredCycle: ExperimentCycle | undefined;
+  try {
+    configuredCycle = loadConfig(agentDir).cycles?.find(
+      (candidate) => candidate.agent === experiment.agent && candidate.metric === experiment.metric,
+    );
+  } catch {
+    // A malformed optional config must not break experiment state cleanup.
+  }
+  // `experiment.cycle` was added with per-cycle active slots. Resolve older
+  // history records through config so an already-running legacy experiment
+  // still evaluates against the correct cycle slot.
+  const cycle = experiment.cycle || configuredCycle?.name || experiment.metric;
+  const safeCycle = cycle.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'default';
+  return join(agentDir, 'experiments', `active-${safeCycle}.json`);
 }
 
 /**
@@ -239,10 +261,11 @@ export function runExperiment(
 
   saveExperiment(agentDir, experiment);
 
-  // Write active.json
+  // Each cycle has an independent active slot so concurrent cycles do not
+  // overwrite one another.
   const activeDir = join(agentDir, 'experiments');
   ensureDir(activeDir);
-  atomicWriteSync(join(activeDir, 'active.json'), JSON.stringify(experiment, null, 2));
+  atomicWriteSync(activeExperimentPath(agentDir, experiment), JSON.stringify(experiment, null, 2));
 
   return experiment;
 }
@@ -344,13 +367,25 @@ export function evaluateExperiment(
     .join('\n');
   appendFileSync(learningsPath, learningEntry + '\n', 'utf-8');
 
-  // Remove active.json
-  const activePath = join(expDir, 'active.json');
+  // Remove only this cycle's active slot. Other cycles may still be running.
+  const activePath = activeExperimentPath(agentDir, experiment);
   if (existsSync(activePath)) {
     try {
       unlinkSync(activePath);
     } catch {
       // ignore
+    }
+  }
+
+  // One-time compatibility cleanup for experiments started before per-cycle
+  // slots existed. Never remove a legacy slot belonging to another run.
+  const legacyActivePath = join(expDir, 'active.json');
+  if (existsSync(legacyActivePath)) {
+    try {
+      const legacy = JSON.parse(readFileSync(legacyActivePath, 'utf-8')) as Partial<Experiment>;
+      if (legacy.id === experiment.id) unlinkSync(legacyActivePath);
+    } catch {
+      // Leave malformed or unrelated legacy state untouched.
     }
   }
 

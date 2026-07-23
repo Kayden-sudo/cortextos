@@ -34,7 +34,7 @@ Read the output carefully. Pay attention to:
 - Your current keep rate and trajectory
 
 ### Step 2: Evaluate Previous Experiment
-If there is an active experiment (check `experiments/active.json`):
+If there is an active experiment for this cycle (check `experiments/active-<cycle>.json`):
 - Compare ALL relevant aspects: the surface changes you made, the context around those changes, and the output metric
 - Measure the metric using the configured measurement method
 - Run evaluate-experiment:

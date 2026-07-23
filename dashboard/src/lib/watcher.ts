@@ -15,7 +15,17 @@ import type { SSEEvent } from './types';
 const globalForWatcher = globalThis as unknown as {
   __cortextos_emitter: EventEmitter | undefined;
   __cortextos_watcher: FSWatcher | undefined;
+  __cortextos_full_sync_timer: NodeJS.Timeout | undefined;
 };
+
+const DEFAULT_FULL_SYNC_INTERVAL_MS = 5 * 60 * 1000;
+
+function getFullSyncIntervalMs(): number {
+  const configured = Number(process.env.DASHBOARD_FULL_SYNC_INTERVAL_MS);
+  return Number.isFinite(configured) && configured > 0
+    ? configured
+    : DEFAULT_FULL_SYNC_INTERVAL_MS;
+}
 
 export const emitter: EventEmitter =
   globalForWatcher.__cortextos_emitter ?? new EventEmitter();
@@ -117,6 +127,22 @@ function createWatcher(): FSWatcher {
   return watcher;
 }
 
+function startFallbackFullSync(): void {
+  if (globalForWatcher.__cortextos_full_sync_timer) return;
+
+  const intervalMs = getFullSyncIntervalMs();
+  const timer = setInterval(() => {
+    try {
+      syncAll();
+    } catch (err) {
+      console.error('[watcher] Periodic full sync failed:', err);
+    }
+  }, intervalMs);
+  timer.unref?.();
+  globalForWatcher.__cortextos_full_sync_timer = timer;
+  console.log(`[watcher] Periodic full sync enabled every ${intervalMs}ms`);
+}
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
@@ -134,10 +160,8 @@ export function initWatcher(): FSWatcher {
   syncAll();
 
   const watcher = createWatcher();
-
-  if (process.env.NODE_ENV !== 'production') {
-    globalForWatcher.__cortextos_watcher = watcher;
-  }
+  globalForWatcher.__cortextos_watcher = watcher;
+  startFallbackFullSync();
 
   return watcher;
 }
@@ -146,6 +170,10 @@ export function initWatcher(): FSWatcher {
  * Gracefully close the watcher.
  */
 export function stopWatcher(): void {
+  if (globalForWatcher.__cortextos_full_sync_timer) {
+    clearInterval(globalForWatcher.__cortextos_full_sync_timer);
+    globalForWatcher.__cortextos_full_sync_timer = undefined;
+  }
   if (globalForWatcher.__cortextos_watcher) {
     globalForWatcher.__cortextos_watcher.close();
     globalForWatcher.__cortextos_watcher = undefined;

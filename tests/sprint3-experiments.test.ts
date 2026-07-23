@@ -180,8 +180,8 @@ describe('Sprint 3: Experiment Framework', () => {
       expect(result.started_at).toBeTruthy();
       expect(result.changes_description).toBe('Changed button color to red');
 
-      // active.json should exist
-      const activePath = join(testDir, 'experiments', 'active.json');
+      // The cycle-specific active slot should exist.
+      const activePath = join(testDir, 'experiments', 'active-ctr.json');
       expect(existsSync(activePath)).toBe(true);
       const active = JSON.parse(readFileSync(activePath, 'utf-8').trim());
       expect(active.id).toBe(id);
@@ -192,6 +192,48 @@ describe('Sprint 3: Experiment Framework', () => {
       const id = createExperiment(testDir, 'testbot', 'ctr', 'test');
       runExperiment(testDir, id);
       expect(() => runExperiment(testDir, id)).toThrow("expected 'proposed'");
+    });
+
+    it('tracks concurrent cycles independently', () => {
+      const firstId = createExperiment(testDir, 'testbot', 'first_pass_seal_rate', 'Improve first pass', {
+        cycle: 'ci-first-pass',
+      });
+      const qualityId = createExperiment(testDir, 'testbot', 'build_quality', 'Improve build quality', {
+        cycle: 'build-quality',
+      });
+
+      runExperiment(testDir, firstId);
+      runExperiment(testDir, qualityId);
+
+      const firstPath = join(testDir, 'experiments', 'active-ci-first-pass.json');
+      const qualityPath = join(testDir, 'experiments', 'active-build-quality.json');
+      expect(existsSync(firstPath)).toBe(true);
+      expect(existsSync(qualityPath)).toBe(true);
+
+      evaluateExperiment(testDir, firstId, 1);
+      expect(existsSync(firstPath)).toBe(false);
+      expect(existsSync(qualityPath)).toBe(true);
+      expect(JSON.parse(readFileSync(qualityPath, 'utf-8')).id).toBe(qualityId);
+    });
+
+    it('resolves legacy experiments to their configured cycle slot', () => {
+      mkdirSync(join(testDir, 'experiments'), { recursive: true });
+      writeFileSync(join(testDir, 'experiments', 'config.json'), JSON.stringify({
+        cycles: [{
+          name: 'ci-first-pass', agent: 'testbot', metric: 'ci_first_pass_rate',
+          direction: 'higher', window: '24h', measurement: '', surface: '',
+          enabled: true, created_by: 'testbot', created_at: '2026-07-22T00:00:00Z',
+          metric_type: 'quantitative', loop_interval: '24h',
+        }],
+      }));
+      const id = createExperiment(testDir, 'testbot', 'ci_first_pass_rate', 'legacy');
+      const historyPath = join(testDir, 'experiments', 'history', `${id}.json`);
+      const legacy = JSON.parse(readFileSync(historyPath, 'utf-8'));
+      delete legacy.cycle;
+      writeFileSync(historyPath, JSON.stringify(legacy));
+
+      runExperiment(testDir, id);
+      expect(existsSync(join(testDir, 'experiments', 'active-ci-first-pass.json'))).toBe(true);
     });
   });
 
@@ -210,8 +252,8 @@ describe('Sprint 3: Experiment Framework', () => {
       expect(result.completed_at).toBeTruthy();
       expect(result.learning).toBe('Emojis work');
 
-      // active.json should be removed
-      const activePath = join(testDir, 'experiments', 'active.json');
+      // Only this cycle's active slot should be removed.
+      const activePath = join(testDir, 'experiments', 'active-engagement.json');
       expect(existsSync(activePath)).toBe(false);
 
       // results.tsv should exist with data
