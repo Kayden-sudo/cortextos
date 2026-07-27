@@ -1095,6 +1095,16 @@ Reply using: cortextos bus send-telegram ${chatId} '<your reply>'
     // `=== TELEGRAM from [USER: ...]` header). This block predates #592; #592's hardening was never
     // retrofitted here, leaving forged `=== AGENT MESSAGE`/fence-breakout headers un-neutralized.
     if (chatId && this.agent) {
+      // Stop the Telegram spinner IMMEDIATELY and unconditionally. answerCallbackQuery is the
+      // only thing that clears the tap-spinner, so it must not hang on injection succeeding:
+      // a busy PTY defers/drops injectMessage, and the old `if (injected)` gate left the user
+      // tapping into a dead spinner with no feedback (Liam-recurring UX on completion approvals).
+      // vok:/ervok: are the monitor's completion / event-review approval taps — give them an
+      // in-progress toast; the card still flips to "Approved" when the agent processes the tap.
+      if (this.telegramApi) {
+        const toast = /^(er)?vok:/.test(data) ? 'Approving...' : 'Got it';
+        try { await this.telegramApi.answerCallbackQuery(callbackQueryId, toast); } catch { /* ignore */ }
+      }
       const senderName = sanitizeForPtyInjection(query.from?.first_name || 'User');
       const safeData = sanitizeForPtyInjection(data);
       const msg = [
@@ -1104,10 +1114,7 @@ Reply using: cortextos bus send-telegram ${chatId} '<your reply>'
         `Reply using: cortextos bus send-telegram ${chatId} '<your reply>'`,
       ].join('\n');
       const injected = this.agent.injectMessage(msg);
-      if (injected && this.telegramApi) {
-        try { await this.telegramApi.answerCallbackQuery(callbackQueryId, 'Got it'); } catch { /* ignore */ }
-      }
-      this.log(`Injected unhandled callback to agent: ${data.slice(0, 60)}`);
+      this.log(`Injected unhandled callback to agent: ${data.slice(0, 60)} (injected=${injected})`);
     } else {
       this.log(`Unhandled callback data (no agent/chatId): ${data}`);
     }

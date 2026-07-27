@@ -473,6 +473,48 @@ describe('FastChecker', () => {
       expect(api.editMessageText).toHaveBeenCalledWith(999, 42, 'Approved');
     });
 
+    it('vok: completion-approval tap answers "Approving..." immediately even when injection is deferred', async () => {
+      // Regression: the spinner-stop ack must NOT be gated on injectMessage succeeding. A busy
+      // PTY returns false, and the old `if (injected)` gate left Liam tapping a dead spinner.
+      const agent = createMockAgent();
+      agent.injectMessage = vi.fn().mockReturnValue(false); // PTY busy — inject deferred/dropped
+      const api = createMockTelegramApi();
+      const checker = new FastChecker(agent, paths, '/tmp/framework', {
+        telegramApi: api,
+        chatId: '999',
+      });
+
+      await checker.handleCallback(createCallbackQuery('vok:sub-abc123'));
+
+      // Spinner stopped with an in-progress toast despite injection returning false...
+      expect(api.answerCallbackQuery).toHaveBeenCalledWith('cb-123', 'Approving...');
+      // ...and the tap was still forwarded to the agent to run the actual approve.
+      expect(agent.injectMessage).toHaveBeenCalled();
+    });
+
+    it('ervok: event-review tap also answers "Approving..."', async () => {
+      const agent = createMockAgent();
+      const api = createMockTelegramApi();
+      const checker = new FastChecker(agent, paths, '/tmp/framework', {
+        telegramApi: api,
+        chatId: '999',
+      });
+      await checker.handleCallback(createCallbackQuery('ervok:crew-77'));
+      expect(api.answerCallbackQuery).toHaveBeenCalledWith('cb-123', 'Approving...');
+    });
+
+    it('other unhandled callbacks still ack "Got it" unconditionally (spinner never hangs)', async () => {
+      const agent = createMockAgent();
+      agent.injectMessage = vi.fn().mockReturnValue(false);
+      const api = createMockTelegramApi();
+      const checker = new FastChecker(agent, paths, '/tmp/framework', {
+        telegramApi: api,
+        chatId: '999',
+      });
+      await checker.handleCallback(createCallbackQuery('somecustomflow:xyz'));
+      expect(api.answerCallbackQuery).toHaveBeenCalledWith('cb-123', 'Got it');
+    });
+
     it('perm_deny writes correct response file', async () => {
       const agent = createMockAgent();
       const api = createMockTelegramApi();
