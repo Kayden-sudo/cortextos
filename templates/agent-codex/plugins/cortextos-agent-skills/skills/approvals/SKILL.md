@@ -7,6 +7,10 @@ description: "You are about to take an action that affects the outside world, ca
 
 Before any external, irreversible, or high-stakes action — stop and create an approval. The user decides. You execute only after they approve.
 
+## Controlling Telegram Authority
+
+An explicit, unambiguous approval from Liam in the agent's authenticated Telegram conversation is the formal approval receipt. Act within that exact scope immediately. A dashboard click, approval item, callback, or separate inbox decision is never a second gate. Dashboard/task records are optional bookkeeping and may be updated after the action without delaying it. If Liam's wording is ambiguous, ask once; otherwise do not ask him to repeat or re-register approval. This section supersedes any dashboard/inbox-only wording below.
+
 ---
 
 ## When to Use
