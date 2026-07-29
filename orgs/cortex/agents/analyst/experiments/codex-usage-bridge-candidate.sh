@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# Candidate only: credential-neutral Codex weekly-usage reader.
+#
+# This file is deliberately NOT wired to a cron or the fleet breaker. It reads
+# the existing Codex runtime credential in memory, never refreshes or rewrites
+# it, and publishes a provider-specific snapshot only after strict validation.
+set -euo pipefail
+
+AUTH_FILE="${CODEX_USAGE_AUTH_FILE:-/root/.codex/auth.json}"
+USAGE_DIR="${CODEX_USAGE_DIR:-/root/.cortextos/default/state/usage}"
+OUTPUT_FILE="${CODEX_USAGE_OUTPUT_FILE:-${USAGE_DIR}/codex-latest.json}"
+ERROR_FILE="${CODEX_USAGE_ERROR_FILE:-${USAGE_DIR}/codex-last-error.json}"
+ENDPOINT="${CODEX_USAGE_ENDPOINT:-https://chatgpt.com/backend-api/wham/usage}"
+AGENT="${CTX_AGENT_NAME:-analyst}"
+EXPECTED_WEEK_SECONDS=604800
+
+mkdir -p "${USAGE_DIR}"
+work_dir="$(mktemp -d)"
+trap 'rm -rf "${work_dir}"' EXIT
+
+atomic_write() {
+  local destination="$1"
+  local source="$2"
+  local temporary="${destination}.tmp.$$"
+  install -m 0600 "${source}" "${temporary}"
+  mv "${temporary}" "${destination}"
+}
+
+record_error() {
+  local reason="$1"
+  local http_status="${2:-null}"
+  jq -n \
+    --arg agent "${AGENT}" \
+    --arg observed_at "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" \
+    --arg reason "${reason}" \
+    --arg http_status "${http_status}" \
+    '{
+      schema_version: 1,
+      agent: $agent,
+      provider: "openai_codex",
+      source: "codex_wham_usage",
+      status: "error",
+      trust: "unavailable",
+      observed_at: $observed_at,
+      error: {
+        reason: $reason,
+        http_status: (if $http_status == "null" then null else $http_status end)
+      },
+      last_good_snapshot_preserved: true
+    }' > "${work_dir}/error.json"
+  atomic_write "${ERROR_FILE}" "${work_dir}/error.json"
+}
+
+http_status=""
+if [[ -n "${CODEX_USAGE_FIXTURE_BODY:-}" ]]; then
+  # Test-only injection: never reads live credentials or performs network I/O.
+  cp "${CODEX_USAGE_FIXTURE_BODY}" "${work_dir}/body.json"
+  if [[ -n "${CODEX_USAGE_FIXTURE_HEADERS:-}" ]]; then
+    cp "${CODEX_USAGE_FIXTURE_HEADERS}" "${work_dir}/headers.txt"
+  else
+    : > "${work_dir}/headers.txt"
+  fi
+  http_status="${CODEX_USAGE_FIXTURE_STATUS:-200}"
+else
+  if [[ ! -r "${AUTH_FILE}" ]]; then
+    record_error "auth_file_unreadable"
+    exit 2
+  fi
+  token="$(jq -er '.tokens.access_token | select(type == "string" and length > 0)' "${AUTH_FILE}" 2>/dev/null)" || {
+    record_error "access_token_missing"
+    exit 2
+  }
+  account_id="$(jq -er '.tokens.account_id | select(type == "string" and length > 0)' "${AUTH_FILE}" 2>/dev/null)" || {
+    record_error "account_id_missing"
+    exit 2
+  }
+  http_status="$(
+    curl -sS --max-time 20 \
+      -D "${work_dir}/headers.txt" \
+      -o "${work_dir}/body.json" \
+      -w '%{http_code}' \
+      -H "Authorization: Bearer ${token}" \
+      -H "ChatGPT-Account-Id: ${account_id}" \
+      -H 'Accept: application/json' \
+      -H 'User-Agent: codex-usage-bridge/1' \
+      "${ENDPOINT}" 2>/dev/null
+  )" || http_status="000"
+  unset token account_id
+fi
+
+if [[ "${http_status}" != "200" ]]; then
+  record_error "http_error" "${http_status}"
+  exit 3
+fi
+
+source_timestamp="$(
+  awk 'BEGIN{IGNORECASE=1} /^date:[[:space:]]/ {
+    sub(/\r$/, "", $0); sub(/^[^:]+:[[:space:]]*/, "", $0); print; exit
+  }' "${work_dir}/headers.txt"
+)"
+if [[ -n "${source_timestamp}" ]]; then
+  source_timestamp_iso="$(date -u -d "${source_timestamp}" +'%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || true)"
+else
+  source_timestamp_iso=""
+fi
+
+if ! jq -e --argjson expected "${EXPECTED_WEEK_SECONDS}" '
+  (.rate_limit.allowed | type) == "boolean" and
+  (.rate_limit.limit_reached | type) == "boolean" and
+  (.rate_limit.primary_window.used_percent | type) == "number" and
+  (.rate_limit.primary_window.used_percent >= 0) and
+  (.rate_limit.primary_window.used_percent <= 100) and
+  (.rate_limit.primary_window.limit_window_seconds == $expected) and
+  (.rate_limit.primary_window.reset_at | type) == "number" and
+  (.rate_limit.primary_window.reset_at > 0) and
+  (.credits.has_credits | type) == "boolean" and
+  (.credits.balance | type) == "string" and
+  (.credits.balance | test("^[0-9]+([.][0-9]+)?$"))
+' "${work_dir}/body.json" >/dev/null 2>&1; then
+  record_error "schema_or_weekly_bucket_invalid" "${http_status}"
+  exit 4
+fi
+
+observed_at="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+jq \
+  --arg agent "${AGENT}" \
+  --arg observed_at "${observed_at}" \
+  --arg source_timestamp "${source_timestamp_iso}" \
+  --argjson expected "${EXPECTED_WEEK_SECONDS}" '
+  .rate_limit.primary_window as $weekly |
+  {
+    schema_version: 1,
+    agent: $agent,
+    provider: "openai_codex",
+    source: "codex_wham_usage",
+    status: "healthy",
+    trust: "measured",
+    observed_at: $observed_at,
+    source_timestamp:
+      (if $source_timestamp == "" then null else $source_timestamp end),
+    source_timestamp_basis:
+      (if $source_timestamp == "" then "local_receive_time_only" else "http_date_header" end),
+    allowed: .rate_limit.allowed,
+    limit_reached: .rate_limit.limit_reached,
+    weekly: {
+      bucket: "rate_limit.primary_window",
+      window_seconds: $weekly.limit_window_seconds,
+      used_pct: $weekly.used_percent,
+      remaining_pct: (100 - $weekly.used_percent),
+      reset_at_epoch: $weekly.reset_at,
+      reset_at: ($weekly.reset_at | todateiso8601),
+      reset_after_seconds: ($weekly.reset_after_seconds // null)
+    },
+    secondary_window:
+      (if .rate_limit.secondary_window == null then null else {
+        used_pct: .rate_limit.secondary_window.used_percent,
+        window_seconds: .rate_limit.secondary_window.limit_window_seconds,
+        reset_at_epoch: .rate_limit.secondary_window.reset_at
+      } end),
+    credits: {
+      has_credits: .credits.has_credits,
+      remaining: .credits.balance,
+      unlimited: (.credits.unlimited // false),
+      overage_limit_reached: (.credits.overage_limit_reached // false)
+    },
+    additional_buckets:
+      [(.additional_rate_limits // [])[] | {
+        limit_name: (.limit_name // null),
+        metered_feature: (.metered_feature // null),
+        primary_window: (.rate_limit.primary_window // null)
+      }]
+  }
+' "${work_dir}/body.json" > "${work_dir}/snapshot.json"
+
+atomic_write "${OUTPUT_FILE}" "${work_dir}/snapshot.json"
+rm -f "${ERROR_FILE}"
+jq '{status,provider,source,observed_at,source_timestamp,weekly,credits}' "${work_dir}/snapshot.json"
