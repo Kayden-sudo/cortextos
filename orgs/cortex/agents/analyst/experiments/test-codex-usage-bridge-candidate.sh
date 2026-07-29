@@ -3,6 +3,7 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 bridge="${script_dir}/codex-usage-bridge-candidate.sh"
+status_reader="${script_dir}/codex-usage-status-candidate.sh"
 test_dir="$(mktemp -d)"
 trap 'rm -rf "${test_dir}"' EXIT
 
@@ -68,7 +69,7 @@ run_fixture() {
 
 run_fixture "${test_dir}/good.json" 200
 snapshot="${test_dir}/state/codex-latest.json"
-assert_jq "${snapshot}" '.status == "healthy" and .trust == "measured"'
+assert_jq "${snapshot}" '.status == "API_FRESH" and .trust == "measured"'
 assert_jq "${snapshot}" '.provider == "openai_codex" and .source == "codex_wham_usage"'
 assert_jq "${snapshot}" '.weekly.bucket == "rate_limit.primary_window"'
 assert_jq "${snapshot}" '.weekly.window_seconds == 604800'
@@ -77,10 +78,56 @@ assert_jq "${snapshot}" '.weekly.reset_at_epoch == 1785813190 and .weekly.reset_
 assert_jq "${snapshot}" '.credits.remaining == "0" and .credits.has_credits == false'
 assert_jq "${snapshot}" '.source_timestamp == "2026-07-29T04:00:00Z" and .source_timestamp_basis == "http_date_header"'
 assert_jq "${snapshot}" '.secondary_window == null and (.additional_buckets | length) == 1'
+assert_jq "${snapshot}" '(.valid_until | fromdateiso8601) <= .weekly.reset_at_epoch and .freshness_seconds == 21600'
 if rg -q 'must-not-leak|example[.]test' "${snapshot}"; then
   echo "secret/identity redaction failed" >&2
   exit 1
 fi
+pass_count=$((pass_count + 1))
+
+# Exercise the real credential-reading branch with a fake curl binary and prove
+# the auth file is byte-identical afterward. Fake values must also stay absent
+# from every emitted state file.
+mkdir -p "${test_dir}/fakebin"
+cat > "${test_dir}/fake-auth.json" <<'EOF'
+{"tokens":{"access_token":"fake-secret-token","account_id":"fake-account-id"}}
+EOF
+cat > "${test_dir}/fakebin/curl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+headers=""
+body=""
+while (($#)); do
+  case "$1" in
+    -D) headers="$2"; shift 2 ;;
+    -o) body="$2"; shift 2 ;;
+    -w) shift 2 ;;
+    *) shift ;;
+  esac
+done
+cp "${FAKE_CURL_HEADERS}" "${headers}"
+cp "${FAKE_CURL_BODY}" "${body}"
+printf '200'
+EOF
+chmod 0755 "${test_dir}/fakebin/curl"
+auth_hash_before="$(sha256sum "${test_dir}/fake-auth.json" | awk '{print $1}')"
+PATH="${test_dir}/fakebin:${PATH}" \
+FAKE_CURL_HEADERS="${test_dir}/headers.txt" \
+FAKE_CURL_BODY="${test_dir}/good.json" \
+CODEX_USAGE_AUTH_FILE="${test_dir}/fake-auth.json" \
+CODEX_USAGE_DIR="${test_dir}/mutation-state" \
+  bash "${bridge}" >/dev/null
+[[ "$(sha256sum "${test_dir}/fake-auth.json" | awk '{print $1}')" == "${auth_hash_before}" ]]
+pass_count=$((pass_count + 1))
+if rg -q 'fake-secret-token|fake-account-id' "${test_dir}/mutation-state"; then
+  echo "credential leaked from exercised auth branch" >&2
+  exit 1
+fi
+pass_count=$((pass_count + 1))
+
+observation_key="$(jq -r '.observation_key' "${snapshot}")"
+run_fixture "${test_dir}/good.json" 200
+[[ "$(jq -r '.observation_key' "${snapshot}")" == "${observation_key}" ]]
 pass_count=$((pass_count + 1))
 
 snapshot_hash="$(sha256sum "${snapshot}" | awk '{print $1}')"
@@ -112,6 +159,30 @@ if run_fixture "${test_dir}/malformed.json" 200; then
 fi
 [[ "$(sha256sum "${snapshot}" | awk '{print $1}')" == "${snapshot_hash}" ]]
 pass_count=$((pass_count + 1))
+
+snapshot_observed="$(jq -r '.observed_at | fromdateiso8601' "${snapshot}")"
+jq --arg newer "$(date -u -d "@$((snapshot_observed + 1))" +'%Y-%m-%dT%H:%M:%SZ')" \
+  '.observed_at = $newer' "${test_dir}/state/codex-last-error.json" > "${test_dir}/newer-error.json"
+mv "${test_dir}/newer-error.json" "${test_dir}/state/codex-last-error.json"
+fresh_now=$(( $(jq -r '.observed_at | fromdateiso8601' "${snapshot}") + 1 ))
+CODEX_USAGE_DIR="${test_dir}/state" CODEX_USAGE_NOW_EPOCH="${fresh_now}" \
+  bash "${status_reader}" > "${test_dir}/fresh-status.json"
+assert_jq "${test_dir}/fresh-status.json" '.status == "API_BLIND" and .current_usage == null and .reason == "newer_api_error"'
+
+rm -f "${test_dir}/state/codex-last-error.json"
+CODEX_USAGE_DIR="${test_dir}/state" CODEX_USAGE_NOW_EPOCH="${fresh_now}" \
+  bash "${status_reader}" > "${test_dir}/fresh-status.json"
+assert_jq "${test_dir}/fresh-status.json" '.status == "API_FRESH" and .current_usage.weekly.remaining_pct == 47 and .last_good == null'
+
+stale_now=$(( $(jq -r '.valid_until | fromdateiso8601' "${snapshot}") + 1 ))
+CODEX_USAGE_DIR="${test_dir}/state" CODEX_USAGE_NOW_EPOCH="${stale_now}" \
+  bash "${status_reader}" > "${test_dir}/stale-status.json"
+assert_jq "${test_dir}/stale-status.json" '.status == "API_STALE" and .current_usage == null and .last_good.weekly.remaining_pct == 47 and .reason == "freshness_expired"'
+
+reset_now="$(jq -r '.weekly.reset_at_epoch' "${snapshot}")"
+CODEX_USAGE_DIR="${test_dir}/state" CODEX_USAGE_NOW_EPOCH="${reset_now}" \
+  bash "${status_reader}" > "${test_dir}/reset-status.json"
+assert_jq "${test_dir}/reset-status.json" '.status == "API_STALE" and .current_usage == null and .reason == "reset_boundary_reached"'
 
 if rg -q 'must-not-leak|example[.]test' "${test_dir}/state"; then
   echo "identity leaked into state files" >&2

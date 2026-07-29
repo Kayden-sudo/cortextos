@@ -13,6 +13,7 @@ ERROR_FILE="${CODEX_USAGE_ERROR_FILE:-${USAGE_DIR}/codex-last-error.json}"
 ENDPOINT="${CODEX_USAGE_ENDPOINT:-https://chatgpt.com/backend-api/wham/usage}"
 AGENT="${CTX_AGENT_NAME:-analyst}"
 EXPECTED_WEEK_SECONDS=604800
+FRESHNESS_SECONDS="${CODEX_USAGE_FRESHNESS_SECONDS:-21600}"
 
 mkdir -p "${USAGE_DIR}"
 work_dir="$(mktemp -d)"
@@ -122,10 +123,31 @@ if ! jq -e --argjson expected "${EXPECTED_WEEK_SECONDS}" '
 fi
 
 observed_at="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+observed_epoch="$(date -u -d "${observed_at}" +%s)"
+reset_epoch="$(jq -r '.rate_limit.primary_window.reset_at' "${work_dir}/body.json")"
+fresh_until_epoch=$((observed_epoch + FRESHNESS_SECONDS))
+if (( reset_epoch < fresh_until_epoch )); then
+  valid_until_epoch="${reset_epoch}"
+else
+  valid_until_epoch="${fresh_until_epoch}"
+fi
+valid_until="$(date -u -d "@${valid_until_epoch}" +'%Y-%m-%dT%H:%M:%SZ')"
+observation_key="$(
+  jq -cS '{
+    provider:"openai_codex",
+    used_pct:.rate_limit.primary_window.used_percent,
+    window_seconds:.rate_limit.primary_window.limit_window_seconds,
+    reset_at:.rate_limit.primary_window.reset_at,
+    credits:.credits.balance
+  }' "${work_dir}/body.json" | sha256sum | awk '{print $1}'
+)"
 jq \
   --arg agent "${AGENT}" \
   --arg observed_at "${observed_at}" \
   --arg source_timestamp "${source_timestamp_iso}" \
+  --arg valid_until "${valid_until}" \
+  --arg observation_key "${observation_key}" \
+  --argjson freshness_seconds "${FRESHNESS_SECONDS}" \
   --argjson expected "${EXPECTED_WEEK_SECONDS}" '
   .rate_limit.primary_window as $weekly |
   {
@@ -133,9 +155,12 @@ jq \
     agent: $agent,
     provider: "openai_codex",
     source: "codex_wham_usage",
-    status: "healthy",
+    status: "API_FRESH",
     trust: "measured",
     observed_at: $observed_at,
+    valid_until: $valid_until,
+    freshness_seconds: $freshness_seconds,
+    observation_key: $observation_key,
     source_timestamp:
       (if $source_timestamp == "" then null else $source_timestamp end),
     source_timestamp_basis:
@@ -174,4 +199,4 @@ jq \
 
 atomic_write "${OUTPUT_FILE}" "${work_dir}/snapshot.json"
 rm -f "${ERROR_FILE}"
-jq '{status,provider,source,observed_at,source_timestamp,weekly,credits}' "${work_dir}/snapshot.json"
+jq '{status,provider,source,observed_at,valid_until,source_timestamp,observation_key,weekly,credits}' "${work_dir}/snapshot.json"
