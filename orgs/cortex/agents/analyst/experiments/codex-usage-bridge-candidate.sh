@@ -161,6 +161,19 @@ unset expected_account_id response_account_id
 observed_at="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
 observed_epoch="$(date -u -d "${observed_at}" +%s)"
 reset_epoch="$(jq -r '.rate_limit.primary_window.reset_at' "${work_dir}/body.json")"
+if (( reset_epoch <= observed_epoch )); then
+  record_error "reset_clock_invalid" "${http_status}"
+  exit 5
+fi
+source_clock_skew_seconds=null
+if [[ -n "${source_timestamp_iso}" ]]; then
+  source_epoch="$(date -u -d "${source_timestamp_iso}" +%s)"
+  source_clock_skew_seconds=$((source_epoch - observed_epoch))
+  if (( source_clock_skew_seconds > 300 )); then
+    record_error "source_clock_skew" "${http_status}"
+    exit 5
+  fi
+fi
 fresh_until_epoch=$((observed_epoch + FRESHNESS_SECONDS))
 if (( reset_epoch < fresh_until_epoch )); then
   valid_until_epoch="${reset_epoch}"
@@ -178,6 +191,14 @@ observation_key="$(
     credits:.credits.balance
   }' "${work_dir}/body.json" | sha256sum | awk '{print $1}'
 )"
+cycle_key="$(
+  jq -cS '{
+    provider:"openai_codex",
+    account_id:.account_id,
+    window_seconds:.rate_limit.primary_window.limit_window_seconds,
+    reset_at:.rate_limit.primary_window.reset_at
+  }' "${work_dir}/body.json" | sha256sum | awk '{print $1}'
+)"
 jq \
   --arg agent "${AGENT}" \
   --arg observed_at "${observed_at}" \
@@ -189,6 +210,8 @@ jq \
   --arg response_account_fingerprint "${response_account_fingerprint}" \
   --arg valid_until "${valid_until}" \
   --arg observation_key "${observation_key}" \
+  --arg cycle_key "${cycle_key}" \
+  --argjson source_clock_skew_seconds "${source_clock_skew_seconds}" \
   --argjson freshness_seconds "${FRESHNESS_SECONDS}" \
   --argjson expected "${EXPECTED_WEEK_SECONDS}" '
   .rate_limit.primary_window as $weekly |
@@ -211,10 +234,12 @@ jq \
     valid_until: $valid_until,
     freshness_seconds: $freshness_seconds,
     observation_key: $observation_key,
+    cycle_key: $cycle_key,
     source_timestamp:
       (if $source_timestamp == "" then null else $source_timestamp end),
     source_timestamp_basis:
       (if $source_timestamp == "" then "local_receive_time_only" else "http_date_header" end),
+    source_clock_skew_seconds: $source_clock_skew_seconds,
     allowed: .rate_limit.allowed,
     limit_reached: .rate_limit.limit_reached,
     weekly: {

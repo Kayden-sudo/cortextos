@@ -8,25 +8,25 @@ ERROR_FILE="${CODEX_USAGE_ERROR_FILE:-${USAGE_DIR}/codex-last-error.json}"
 NOW_EPOCH="${CODEX_USAGE_NOW_EPOCH:-$(date -u +%s)}"
 
 if [[ ! -r "${SNAPSHOT}" ]]; then
-  jq -n '{status:"API_BLIND",current_usage:null,last_good:null,reason:"no_measured_snapshot"}'
+  jq -n '{provider:"openai_codex",status:"API_BLIND",current_usage:null,last_good:null,reason:"no_measured_snapshot",notification_key:"API_BLIND:openai_codex:no_measured_snapshot"}'
   exit 0
 fi
 
 if ! jq -e '.status == "API_FRESH" and .trust == "measured" and .source == "codex_wham_usage" and .provider == "openai_codex"' "${SNAPSHOT}" >/dev/null 2>&1; then
-  jq -n '{status:"API_BLIND",current_usage:null,last_good:null,reason:"untrusted_snapshot"}'
+  jq -n '{provider:"openai_codex",status:"API_BLIND",current_usage:null,last_good:null,reason:"untrusted_snapshot",notification_key:"API_BLIND:openai_codex:untrusted_snapshot"}'
   exit 0
 fi
 
 observed_epoch="$(jq -er '.observed_at | fromdateiso8601' "${SNAPSHOT}" 2>/dev/null)" || {
-  jq -n '{status:"API_BLIND",current_usage:null,last_good:null,reason:"snapshot_invalid"}'
+  jq -n '{provider:"openai_codex",status:"API_BLIND",current_usage:null,last_good:null,reason:"snapshot_invalid",notification_key:"API_BLIND:openai_codex:snapshot_invalid"}'
   exit 0
 }
 valid_until_epoch="$(jq -er '.valid_until | fromdateiso8601' "${SNAPSHOT}" 2>/dev/null)" || {
-  jq -n '{status:"API_BLIND",current_usage:null,last_good:null,reason:"snapshot_invalid"}'
+  jq -n '{provider:"openai_codex",status:"API_BLIND",current_usage:null,last_good:null,reason:"snapshot_invalid",notification_key:"API_BLIND:openai_codex:snapshot_invalid"}'
   exit 0
 }
 reset_epoch="$(jq -er '.weekly.reset_at_epoch | numbers' "${SNAPSHOT}" 2>/dev/null)" || {
-  jq -n '{status:"API_BLIND",current_usage:null,last_good:null,reason:"snapshot_invalid"}'
+  jq -n '{provider:"openai_codex",status:"API_BLIND",current_usage:null,last_good:null,reason:"snapshot_invalid",notification_key:"API_BLIND:openai_codex:snapshot_invalid"}'
   exit 0
 }
 
@@ -37,6 +37,7 @@ fi
 
 if (( error_epoch > observed_epoch )); then
   jq '{
+    provider:"openai_codex",
     status:"API_BLIND",
     current_usage:null,
     reason:"newer_api_error",
@@ -45,12 +46,14 @@ if (( error_epoch > observed_epoch )); then
       valid_until:.valid_until,
       weekly:.weekly,
       credits:.credits,
-      observation_key:.observation_key
+      observation_key:.observation_key,
+      cycle_key:.cycle_key
     },
     notification_key:("API_BLIND:" + .observation_key)
   }' "${SNAPSHOT}"
 elif (( NOW_EPOCH >= valid_until_epoch || NOW_EPOCH >= reset_epoch )); then
   jq '{
+    provider:"openai_codex",
     status:"API_STALE",
     current_usage:null,
     reason:(if ($now >= .weekly.reset_at_epoch) then "reset_boundary_reached" else "freshness_expired" end),
@@ -59,12 +62,14 @@ elif (( NOW_EPOCH >= valid_until_epoch || NOW_EPOCH >= reset_epoch )); then
       valid_until:.valid_until,
       weekly:.weekly,
       credits:.credits,
-      observation_key:.observation_key
+      observation_key:.observation_key,
+      cycle_key:.cycle_key
     },
     notification_key:("API_STALE:" + .observation_key)
   }' --argjson now "${NOW_EPOCH}" "${SNAPSHOT}"
 else
   jq '{
+    provider:"openai_codex",
     status:"API_FRESH",
     reason:null,
     current_usage:{
@@ -72,7 +77,8 @@ else
       valid_until:.valid_until,
       weekly:.weekly,
       credits:.credits,
-      observation_key:.observation_key
+      observation_key:.observation_key,
+      cycle_key:.cycle_key
     },
     last_good:null,
     notification_key:null

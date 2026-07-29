@@ -4,6 +4,7 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 bridge="${script_dir}/codex-usage-bridge-candidate.sh"
 status_reader="${script_dir}/codex-usage-status-candidate.sh"
+notify_consumer="${script_dir}/codex-usage-notify-candidate.sh"
 test_dir="$(mktemp -d)"
 trap 'rm -rf "${test_dir}"' EXIT
 
@@ -61,10 +62,11 @@ EOF
 run_fixture() {
   local body="$1"
   local status="$2"
+  local headers="${3:-${test_dir}/headers.txt}"
   CODEX_USAGE_DIR="${test_dir}/state" \
   CODEX_USAGE_TEST_MODE="fixture" \
   CODEX_USAGE_FIXTURE_BODY="${body}" \
-  CODEX_USAGE_FIXTURE_HEADERS="${test_dir}/headers.txt" \
+  CODEX_USAGE_FIXTURE_HEADERS="${headers}" \
   CODEX_USAGE_FIXTURE_STATUS="${status}" \
     bash "${bridge}" >/dev/null
 }
@@ -113,14 +115,15 @@ run_fixture "${test_dir}/good.json" 200
 pass_count=$((pass_count + 1))
 
 snapshot_hash="$(sha256sum "${snapshot}" | awk '{print $1}')"
-if run_fixture "${test_dir}/good.json" 403; then
-  echo "HTTP error unexpectedly succeeded" >&2
-  exit 1
-fi
-[[ "$(sha256sum "${snapshot}" | awk '{print $1}')" == "${snapshot_hash}" ]]
-pass_count=$((pass_count + 1))
-assert_jq "${test_dir}/state/codex-last-error.json" \
-  '.status == "error" and .error.reason == "http_error" and .error.http_status == "403" and .last_good_snapshot_preserved == true'
+for http_error in 403 429 500 503 000; do
+  if run_fixture "${test_dir}/good.json" "${http_error}"; then
+    echo "HTTP ${http_error} unexpectedly succeeded" >&2
+    exit 1
+  fi
+  [[ "$(sha256sum "${snapshot}" | awk '{print $1}')" == "${snapshot_hash}" ]]
+  assert_jq "${test_dir}/state/codex-last-error.json" \
+    ".status == \"error\" and .error.reason == \"http_error\" and .error.http_status == \"${http_error}\" and .last_good_snapshot_preserved == true"
+done
 
 jq '.rate_limit.primary_window.limit_window_seconds = 18000' \
   "${test_dir}/good.json" > "${test_dir}/wrong-bucket.json"
@@ -141,6 +144,41 @@ if run_fixture "${test_dir}/malformed.json" 200; then
 fi
 [[ "$(sha256sum "${snapshot}" | awk '{print $1}')" == "${snapshot_hash}" ]]
 pass_count=$((pass_count + 1))
+
+jq '.rate_limit.primary_window.used_percent = "53"' \
+  "${test_dir}/good.json" > "${test_dir}/body-drift.json"
+if run_fixture "${test_dir}/body-drift.json" 200; then
+  echo "body drift unexpectedly succeeded" >&2
+  exit 1
+fi
+[[ "$(sha256sum "${snapshot}" | awk '{print $1}')" == "${snapshot_hash}" ]]
+pass_count=$((pass_count + 1))
+
+jq '.rate_limit.secondary_window = {used_percent:99,limit_window_seconds:18000,reset_at:1785300000}
+    | .additional_rate_limits[0].rate_limit.primary_window.used_percent = 99' \
+  "${test_dir}/good.json" > "${test_dir}/multiple-buckets.json"
+run_fixture "${test_dir}/multiple-buckets.json" 200
+assert_jq "${snapshot}" '.weekly.used_pct == 53 and .weekly.window_seconds == 604800 and .secondary_window.used_pct == 99 and .additional_buckets[0].primary_window.used_percent == 99'
+snapshot_hash="$(sha256sum "${snapshot}" | awk '{print $1}')"
+
+jq '.rate_limit.primary_window.reset_at = 1' \
+  "${test_dir}/good.json" > "${test_dir}/past-reset.json"
+if run_fixture "${test_dir}/past-reset.json" 200; then
+  echo "past reset unexpectedly succeeded" >&2
+  exit 1
+fi
+[[ "$(sha256sum "${snapshot}" | awk '{print $1}')" == "${snapshot_hash}" ]]
+assert_jq "${test_dir}/state/codex-last-error.json" '.error.reason == "reset_clock_invalid"'
+
+future_header="${test_dir}/future-headers.txt"
+printf 'HTTP/2 200\ndate: %s\ncontent-type: application/json\n' \
+  "$(date -u -d '+10 minutes' -R)" > "${future_header}"
+if run_fixture "${test_dir}/good.json" 200 "${future_header}"; then
+  echo "future source clock unexpectedly succeeded" >&2
+  exit 1
+fi
+[[ "$(sha256sum "${snapshot}" | awk '{print $1}')" == "${snapshot_hash}" ]]
+assert_jq "${test_dir}/state/codex-last-error.json" '.error.reason == "source_clock_skew"'
 
 snapshot_observed="$(jq -r '.observed_at | fromdateiso8601' "${snapshot}")"
 jq --arg newer "$(date -u -d "@$((snapshot_observed + 1))" +'%Y-%m-%dT%H:%M:%SZ')" \
@@ -169,6 +207,47 @@ reset_now="$(jq -r '.weekly.reset_at_epoch' "${snapshot}")"
 CODEX_USAGE_DIR="${test_dir}/state" CODEX_USAGE_NOW_EPOCH="${reset_now}" \
   bash "${status_reader}" > "${test_dir}/reset-status.json"
 assert_jq "${test_dir}/reset-status.json" '.status == "API_STALE" and .current_usage == null and .reason == "reset_boundary_reached"'
+
+# Recovery from stale restores a current measured view without reusing stale data.
+CODEX_USAGE_DIR="${test_dir}/state" CODEX_USAGE_NOW_EPOCH="${fresh_now}" \
+  bash "${status_reader}" > "${test_dir}/recovered-status.json"
+assert_jq "${test_dir}/recovered-status.json" '.status == "API_FRESH" and .current_usage != null and .last_good == null'
+
+# Cross-provider snapshots are never consumed as Codex usage.
+jq '.provider = "anthropic_claude"' "${snapshot}" > "${test_dir}/cross-provider.json"
+CODEX_USAGE_OUTPUT_FILE="${test_dir}/cross-provider.json" CODEX_USAGE_NOW_EPOCH="${fresh_now}" \
+  bash "${status_reader}" > "${test_dir}/cross-provider-status.json"
+assert_jq "${test_dir}/cross-provider-status.json" '.provider == "openai_codex" and .status == "API_BLIND" and .current_usage == null and .reason == "untrusted_snapshot"'
+
+# Exercise the real stateful notification consumer: 10%-bucket changes notify
+# once, blind repeats dedupe, stale never notifies, and provider mixing rejects.
+notify_state="${test_dir}/notify-state"
+jq '.current_usage.weekly.used_pct = 0' "${test_dir}/recovered-status.json" > "${test_dir}/notify-0.json"
+CODEX_USAGE_NOTIFY_STATE_DIR="${notify_state}" bash "${notify_consumer}" "${test_dir}/notify-0.json" > "${test_dir}/notify-result.json"
+assert_jq "${test_dir}/notify-result.json" '.notify == false and .reason == "usage_bucket_deduped"'
+
+jq '.current_usage.weekly.used_pct = 19' "${test_dir}/recovered-status.json" > "${test_dir}/notify-19.json"
+CODEX_USAGE_NOTIFY_STATE_DIR="${notify_state}" bash "${notify_consumer}" "${test_dir}/notify-19.json" > "${test_dir}/notify-result.json"
+assert_jq "${test_dir}/notify-result.json" '.notify == true and .event == "USAGE_BUCKET" and .reason == "new_10pct_bucket"'
+CODEX_USAGE_NOTIFY_STATE_DIR="${notify_state}" bash "${notify_consumer}" "${test_dir}/notify-19.json" > "${test_dir}/notify-result.json"
+assert_jq "${test_dir}/notify-result.json" '.notify == false and .reason == "usage_bucket_deduped"'
+
+jq '.current_usage.weekly.used_pct = 20' "${test_dir}/recovered-status.json" > "${test_dir}/notify-20.json"
+CODEX_USAGE_NOTIFY_STATE_DIR="${notify_state}" bash "${notify_consumer}" "${test_dir}/notify-20.json" > "${test_dir}/notify-result.json"
+assert_jq "${test_dir}/notify-result.json" '.notify == true and .event == "USAGE_BUCKET"'
+
+CODEX_USAGE_NOTIFY_STATE_DIR="${notify_state}" bash "${notify_consumer}" "${test_dir}/stale-status.json" > "${test_dir}/notify-result.json"
+assert_jq "${test_dir}/notify-result.json" '.notify == false and .reason == "stale_suppressed"'
+
+blind_status="${test_dir}/cross-provider-status.json"
+CODEX_USAGE_NOTIFY_STATE_DIR="${notify_state}" bash "${notify_consumer}" "${blind_status}" > "${test_dir}/notify-result.json"
+assert_jq "${test_dir}/notify-result.json" '.notify == true and .event == "API_BLIND"'
+CODEX_USAGE_NOTIFY_STATE_DIR="${notify_state}" bash "${notify_consumer}" "${blind_status}" > "${test_dir}/notify-result.json"
+assert_jq "${test_dir}/notify-result.json" '.notify == false and .reason == "blind_deduped"'
+
+jq '.provider = "anthropic_claude"' "${test_dir}/recovered-status.json" > "${test_dir}/notify-claude.json"
+CODEX_USAGE_NOTIFY_STATE_DIR="${notify_state}" bash "${notify_consumer}" "${test_dir}/notify-claude.json" > "${test_dir}/notify-result.json"
+assert_jq "${test_dir}/notify-result.json" '.notify == false and .reason == "provider_or_status_rejected"'
 
 if rg -q 'must-not-leak|example[.]test' "${test_dir}/state"; then
   echo "identity leaked into state files" >&2
