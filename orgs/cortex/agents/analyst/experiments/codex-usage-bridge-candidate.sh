@@ -53,6 +53,7 @@ record_error() {
 }
 
 http_status=""
+expected_account_id=""
 if [[ -n "${CODEX_USAGE_FIXTURE_BODY:-}" ]]; then
   # Test-only injection: never reads live credentials or performs network I/O.
   cp "${CODEX_USAGE_FIXTURE_BODY}" "${work_dir}/body.json"
@@ -75,6 +76,7 @@ else
     record_error "account_id_missing"
     exit 2
   }
+  expected_account_id="${account_id}"
   http_status="$(
     curl -sS --max-time 20 \
       -D "${work_dir}/headers.txt" \
@@ -107,6 +109,9 @@ fi
 
 if ! jq -e --argjson expected "${EXPECTED_WEEK_SECONDS}" '
   (.rate_limit.allowed | type) == "boolean" and
+  (.account_id | type) == "string" and
+  (.account_id | length > 0) and
+  (.plan_type | type) == "string" and
   (.rate_limit.limit_reached | type) == "boolean" and
   (.rate_limit.primary_window.used_percent | type) == "number" and
   (.rate_limit.primary_window.used_percent >= 0) and
@@ -122,6 +127,15 @@ if ! jq -e --argjson expected "${EXPECTED_WEEK_SECONDS}" '
   exit 4
 fi
 
+response_account_id="$(jq -r '.account_id' "${work_dir}/body.json")"
+response_account_fingerprint="$(printf '%s' "${response_account_id}" | sha256sum | awk '{print $1}')"
+if [[ -n "${expected_account_id}" ]]; then
+  request_account_fingerprint="$(printf '%s' "${expected_account_id}" | sha256sum | awk '{print $1}')"
+else
+  request_account_fingerprint=""
+fi
+unset expected_account_id response_account_id
+
 observed_at="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
 observed_epoch="$(date -u -d "${observed_at}" +%s)"
 reset_epoch="$(jq -r '.rate_limit.primary_window.reset_at' "${work_dir}/body.json")"
@@ -135,6 +149,7 @@ valid_until="$(date -u -d "@${valid_until_epoch}" +'%Y-%m-%dT%H:%M:%SZ')"
 observation_key="$(
   jq -cS '{
     provider:"openai_codex",
+    account_id:.account_id,
     used_pct:.rate_limit.primary_window.used_percent,
     window_seconds:.rate_limit.primary_window.limit_window_seconds,
     reset_at:.rate_limit.primary_window.reset_at,
@@ -145,6 +160,8 @@ jq \
   --arg agent "${AGENT}" \
   --arg observed_at "${observed_at}" \
   --arg source_timestamp "${source_timestamp_iso}" \
+  --arg request_account_fingerprint "${request_account_fingerprint}" \
+  --arg response_account_fingerprint "${response_account_fingerprint}" \
   --arg valid_until "${valid_until}" \
   --arg observation_key "${observation_key}" \
   --argjson freshness_seconds "${FRESHNESS_SECONDS}" \
@@ -155,6 +172,14 @@ jq \
     agent: $agent,
     provider: "openai_codex",
     source: "codex_wham_usage",
+    source_identity: {
+      request_account_sha256:
+        (if $request_account_fingerprint == "" then null else $request_account_fingerprint end),
+      response_account_sha256: $response_account_fingerprint,
+      account_namespace_note: "request and response account identifiers are distinct Codex namespaces",
+      plan_type: .plan_type,
+      native_limit_id_binding: "codex"
+    },
     status: "API_FRESH",
     trust: "measured",
     observed_at: $observed_at,

@@ -26,6 +26,7 @@ cat > "${test_dir}/good.json" <<'EOF'
   "account_id": "must-not-leak",
   "email": "must-not-leak@example.test",
   "user_id": "must-not-leak",
+  "plan_type": "pro",
   "rate_limit": {
     "allowed": true,
     "limit_reached": false,
@@ -71,6 +72,7 @@ run_fixture "${test_dir}/good.json" 200
 snapshot="${test_dir}/state/codex-latest.json"
 assert_jq "${snapshot}" '.status == "API_FRESH" and .trust == "measured"'
 assert_jq "${snapshot}" '.provider == "openai_codex" and .source == "codex_wham_usage"'
+assert_jq "${snapshot}" '.source_identity.plan_type == "pro" and .source_identity.native_limit_id_binding == "codex" and (.source_identity.response_account_sha256 | length) == 64'
 assert_jq "${snapshot}" '.weekly.bucket == "rate_limit.primary_window"'
 assert_jq "${snapshot}" '.weekly.window_seconds == 604800'
 assert_jq "${snapshot}" '.weekly.used_pct == 53 and .weekly.remaining_pct == 47'
@@ -90,7 +92,7 @@ pass_count=$((pass_count + 1))
 # from every emitted state file.
 mkdir -p "${test_dir}/fakebin"
 cat > "${test_dir}/fake-auth.json" <<'EOF'
-{"tokens":{"access_token":"fake-secret-token","account_id":"fake-account-id"}}
+{"tokens":{"access_token":"fake-secret-token","account_id":"fake-request-account"}}
 EOF
 cat > "${test_dir}/fakebin/curl" <<'EOF'
 #!/usr/bin/env bash
@@ -119,11 +121,14 @@ CODEX_USAGE_DIR="${test_dir}/mutation-state" \
   bash "${bridge}" >/dev/null
 [[ "$(sha256sum "${test_dir}/fake-auth.json" | awk '{print $1}')" == "${auth_hash_before}" ]]
 pass_count=$((pass_count + 1))
-if rg -q 'fake-secret-token|fake-account-id' "${test_dir}/mutation-state"; then
+if rg -q 'fake-secret-token|fake-request-account|must-not-leak' "${test_dir}/mutation-state"; then
   echo "credential leaked from exercised auth branch" >&2
   exit 1
 fi
 pass_count=$((pass_count + 1))
+
+assert_jq "${test_dir}/mutation-state/codex-latest.json" \
+  '(.source_identity.request_account_sha256 | length) == 64 and (.source_identity.response_account_sha256 | length) == 64 and .source_identity.request_account_sha256 != .source_identity.response_account_sha256'
 
 observation_key="$(jq -r '.observation_key' "${snapshot}")"
 run_fixture "${test_dir}/good.json" 200
