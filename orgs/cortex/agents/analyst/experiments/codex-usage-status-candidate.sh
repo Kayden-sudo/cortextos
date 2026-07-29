@@ -12,6 +12,11 @@ if [[ ! -r "${SNAPSHOT}" ]]; then
   exit 0
 fi
 
+if ! jq -e '.status == "API_FRESH" and .trust == "measured" and .source == "codex_wham_usage" and .provider == "openai_codex"' "${SNAPSHOT}" >/dev/null 2>&1; then
+  jq -n '{status:"API_BLIND",current_usage:null,last_good:null,reason:"untrusted_snapshot"}'
+  exit 0
+fi
+
 observed_epoch="$(jq -er '.observed_at | fromdateiso8601' "${SNAPSHOT}" 2>/dev/null)" || {
   jq -n '{status:"API_BLIND",current_usage:null,last_good:null,reason:"snapshot_invalid"}'
   exit 0

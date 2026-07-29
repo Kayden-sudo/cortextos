@@ -6,14 +6,34 @@
 # it, and publishes a provider-specific snapshot only after strict validation.
 set -euo pipefail
 
-AUTH_FILE="${CODEX_USAGE_AUTH_FILE:-/root/.codex/auth.json}"
+AUTH_FILE="/root/.codex/auth.json"
 USAGE_DIR="${CODEX_USAGE_DIR:-/root/.cortextos/default/state/usage}"
 OUTPUT_FILE="${CODEX_USAGE_OUTPUT_FILE:-${USAGE_DIR}/codex-latest.json}"
 ERROR_FILE="${CODEX_USAGE_ERROR_FILE:-${USAGE_DIR}/codex-last-error.json}"
-ENDPOINT="${CODEX_USAGE_ENDPOINT:-https://chatgpt.com/backend-api/wham/usage}"
+ENDPOINT="https://chatgpt.com/backend-api/wham/usage"
+CURL_BIN="/usr/bin/curl"
 AGENT="${CTX_AGENT_NAME:-analyst}"
 EXPECTED_WEEK_SECONDS=604800
-FRESHNESS_SECONDS="${CODEX_USAGE_FRESHNESS_SECONDS:-21600}"
+FRESHNESS_SECONDS=21600
+MODE="live"
+OUTPUT_SOURCE="codex_wham_usage"
+OUTPUT_TRUST="measured"
+OUTPUT_STATUS="API_FRESH"
+
+if [[ -n "${CODEX_USAGE_ENDPOINT:-}" || -n "${CODEX_USAGE_AUTH_FILE:-}" || -n "${CODEX_USAGE_FRESHNESS_SECONDS:-}" ]]; then
+  echo "endpoint, auth-file, and freshness overrides are forbidden" >&2
+  exit 6
+fi
+if [[ -n "${CODEX_USAGE_FIXTURE_BODY:-}" || -n "${CODEX_USAGE_FIXTURE_HEADERS:-}" || -n "${CODEX_USAGE_FIXTURE_STATUS:-}" ]]; then
+  if [[ "${CODEX_USAGE_TEST_MODE:-}" != "fixture" || "${USAGE_DIR}" != /tmp/* ]]; then
+    echo "fixture injection requires CODEX_USAGE_TEST_MODE=fixture and /tmp output" >&2
+    exit 6
+  fi
+  MODE="fixture"
+  OUTPUT_SOURCE="fixture_codex_wham_usage"
+  OUTPUT_TRUST="fixture"
+  OUTPUT_STATUS="TEST_FIXTURE"
+fi
 
 mkdir -p "${USAGE_DIR}"
 work_dir="$(mktemp -d)"
@@ -35,13 +55,15 @@ record_error() {
     --arg observed_at "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" \
     --arg reason "${reason}" \
     --arg http_status "${http_status}" \
+    --arg source "${OUTPUT_SOURCE}" \
+    --arg trust "${OUTPUT_TRUST}" \
     '{
       schema_version: 1,
       agent: $agent,
       provider: "openai_codex",
-      source: "codex_wham_usage",
+      source: $source,
       status: "error",
-      trust: "unavailable",
+      trust: $trust,
       observed_at: $observed_at,
       error: {
         reason: $reason,
@@ -54,7 +76,7 @@ record_error() {
 
 http_status=""
 expected_account_id=""
-if [[ -n "${CODEX_USAGE_FIXTURE_BODY:-}" ]]; then
+if [[ "${MODE}" == "fixture" ]]; then
   # Test-only injection: never reads live credentials or performs network I/O.
   cp "${CODEX_USAGE_FIXTURE_BODY}" "${work_dir}/body.json"
   if [[ -n "${CODEX_USAGE_FIXTURE_HEADERS:-}" ]]; then
@@ -78,7 +100,7 @@ else
   }
   expected_account_id="${account_id}"
   http_status="$(
-    curl -sS --max-time 20 \
+    "${CURL_BIN}" -sS --max-time 20 \
       -D "${work_dir}/headers.txt" \
       -o "${work_dir}/body.json" \
       -w '%{http_code}' \
@@ -160,6 +182,9 @@ jq \
   --arg agent "${AGENT}" \
   --arg observed_at "${observed_at}" \
   --arg source_timestamp "${source_timestamp_iso}" \
+  --arg output_source "${OUTPUT_SOURCE}" \
+  --arg output_trust "${OUTPUT_TRUST}" \
+  --arg output_status "${OUTPUT_STATUS}" \
   --arg request_account_fingerprint "${request_account_fingerprint}" \
   --arg response_account_fingerprint "${response_account_fingerprint}" \
   --arg valid_until "${valid_until}" \
@@ -171,7 +196,7 @@ jq \
     schema_version: 1,
     agent: $agent,
     provider: "openai_codex",
-    source: "codex_wham_usage",
+    source: $output_source,
     source_identity: {
       request_account_sha256:
         (if $request_account_fingerprint == "" then null else $request_account_fingerprint end),
@@ -180,8 +205,8 @@ jq \
       plan_type: .plan_type,
       native_limit_id_binding: "codex"
     },
-    status: "API_FRESH",
-    trust: "measured",
+    status: $output_status,
+    trust: $output_trust,
     observed_at: $observed_at,
     valid_until: $valid_until,
     freshness_seconds: $freshness_seconds,

@@ -62,6 +62,7 @@ run_fixture() {
   local body="$1"
   local status="$2"
   CODEX_USAGE_DIR="${test_dir}/state" \
+  CODEX_USAGE_TEST_MODE="fixture" \
   CODEX_USAGE_FIXTURE_BODY="${body}" \
   CODEX_USAGE_FIXTURE_HEADERS="${test_dir}/headers.txt" \
   CODEX_USAGE_FIXTURE_STATUS="${status}" \
@@ -70,8 +71,8 @@ run_fixture() {
 
 run_fixture "${test_dir}/good.json" 200
 snapshot="${test_dir}/state/codex-latest.json"
-assert_jq "${snapshot}" '.status == "API_FRESH" and .trust == "measured"'
-assert_jq "${snapshot}" '.provider == "openai_codex" and .source == "codex_wham_usage"'
+assert_jq "${snapshot}" '.status == "TEST_FIXTURE" and .trust == "fixture"'
+assert_jq "${snapshot}" '.provider == "openai_codex" and .source == "fixture_codex_wham_usage"'
 assert_jq "${snapshot}" '.source_identity.plan_type == "pro" and .source_identity.native_limit_id_binding == "codex" and (.source_identity.response_account_sha256 | length) == 64'
 assert_jq "${snapshot}" '.weekly.bucket == "rate_limit.primary_window"'
 assert_jq "${snapshot}" '.weekly.window_seconds == 604800'
@@ -87,48 +88,24 @@ if rg -q 'must-not-leak|example[.]test' "${snapshot}"; then
 fi
 pass_count=$((pass_count + 1))
 
-# Exercise the real credential-reading branch with a fake curl binary and prove
-# the auth file is byte-identical afterward. Fake values must also stay absent
-# from every emitted state file.
-mkdir -p "${test_dir}/fakebin"
-cat > "${test_dir}/fake-auth.json" <<'EOF'
-{"tokens":{"access_token":"fake-secret-token","account_id":"fake-request-account"}}
-EOF
-cat > "${test_dir}/fakebin/curl" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-headers=""
-body=""
-while (($#)); do
-  case "$1" in
-    -D) headers="$2"; shift 2 ;;
-    -o) body="$2"; shift 2 ;;
-    -w) shift 2 ;;
-    *) shift ;;
-  esac
-done
-cp "${FAKE_CURL_HEADERS}" "${headers}"
-cp "${FAKE_CURL_BODY}" "${body}"
-printf '200'
-EOF
-chmod 0755 "${test_dir}/fakebin/curl"
-auth_hash_before="$(sha256sum "${test_dir}/fake-auth.json" | awk '{print $1}')"
-PATH="${test_dir}/fakebin:${PATH}" \
-FAKE_CURL_HEADERS="${test_dir}/headers.txt" \
-FAKE_CURL_BODY="${test_dir}/good.json" \
-CODEX_USAGE_AUTH_FILE="${test_dir}/fake-auth.json" \
-CODEX_USAGE_DIR="${test_dir}/mutation-state" \
-  bash "${bridge}" >/dev/null
-[[ "$(sha256sum "${test_dir}/fake-auth.json" | awk '{print $1}')" == "${auth_hash_before}" ]]
-pass_count=$((pass_count + 1))
-if rg -q 'fake-secret-token|fake-request-account|must-not-leak' "${test_dir}/mutation-state"; then
-  echo "credential leaked from exercised auth branch" >&2
+if CODEX_USAGE_DIR="${test_dir}/state" CODEX_USAGE_FIXTURE_BODY="${test_dir}/good.json" \
+  bash "${bridge}" >/dev/null 2>&1; then
+  echo "unfenced fixture unexpectedly succeeded" >&2
   exit 1
 fi
 pass_count=$((pass_count + 1))
-
-assert_jq "${test_dir}/mutation-state/codex-latest.json" \
-  '(.source_identity.request_account_sha256 | length) == 64 and (.source_identity.response_account_sha256 | length) == 64 and .source_identity.request_account_sha256 != .source_identity.response_account_sha256'
+if CODEX_USAGE_ENDPOINT="https://example.test/usage" CODEX_USAGE_DIR="${test_dir}/state" \
+  bash "${bridge}" >/dev/null 2>&1; then
+  echo "endpoint override unexpectedly succeeded" >&2
+  exit 1
+fi
+pass_count=$((pass_count + 1))
+if CODEX_USAGE_AUTH_FILE="${test_dir}/fake-auth.json" CODEX_USAGE_DIR="${test_dir}/state" \
+  bash "${bridge}" >/dev/null 2>&1; then
+  echo "auth-file override unexpectedly succeeded" >&2
+  exit 1
+fi
+pass_count=$((pass_count + 1))
 
 observation_key="$(jq -r '.observation_key' "${snapshot}")"
 run_fixture "${test_dir}/good.json" 200
@@ -172,9 +149,13 @@ mv "${test_dir}/newer-error.json" "${test_dir}/state/codex-last-error.json"
 fresh_now=$(( $(jq -r '.observed_at | fromdateiso8601' "${snapshot}") + 1 ))
 CODEX_USAGE_DIR="${test_dir}/state" CODEX_USAGE_NOW_EPOCH="${fresh_now}" \
   bash "${status_reader}" > "${test_dir}/fresh-status.json"
-assert_jq "${test_dir}/fresh-status.json" '.status == "API_BLIND" and .current_usage == null and .reason == "newer_api_error"'
+assert_jq "${test_dir}/fresh-status.json" '.status == "API_BLIND" and .current_usage == null and .reason == "untrusted_snapshot"'
 
 rm -f "${test_dir}/state/codex-last-error.json"
+# Promote a copy to measured state only inside the isolated consumer fixture.
+jq '.status = "API_FRESH" | .trust = "measured" | .source = "codex_wham_usage"' \
+  "${snapshot}" > "${test_dir}/measured.json"
+mv "${test_dir}/measured.json" "${snapshot}"
 CODEX_USAGE_DIR="${test_dir}/state" CODEX_USAGE_NOW_EPOCH="${fresh_now}" \
   bash "${status_reader}" > "${test_dir}/fresh-status.json"
 assert_jq "${test_dir}/fresh-status.json" '.status == "API_FRESH" and .current_usage.weekly.remaining_pct == 47 and .last_good == null'
