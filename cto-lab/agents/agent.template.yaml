@@ -1,0 +1,17 @@
+schema: nika-cto-lab-agent-template/v1
+enabled: false
+banner: NON-PRODUCTION CTO LAB
+agent_name: REPLACE_ME
+runtime: CHOOSE_CLAUDE_CODE_OR_CODEX
+model: CHOOSE_EXPLICITLY
+instance_id: REPLACE_ME
+org: nika-cto-lab-REPLACE_ME
+state_root: REPLACE_ME
+memory_collection: REPLACE_ME
+task_namespace: REPLACE_ME
+cron_registry: REPLACE_ME
+telegram_credentials_present: false
+production_credentials_present: false
+production_endpoint_access: false
+production_repo_write_access: false
+preview_deploy_only: true

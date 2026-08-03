@@ -1,0 +1,31 @@
+schema: nika-cto-lab-agent-map/v1
+production_namespace_write_authority: false
+agents:
+  - role: cto
+    name_template: cto-lab-nika-cto-<cto-id>
+    owner: cto
+  - role: platform
+    name_template: cto-lab-platform-<cto-id>
+    owner: cto
+  - role: product
+    name_template: cto-lab-product-<cto-id>
+    owner: cto
+  - role: qa
+    name_template: cto-lab-qa-<cto-id>
+    owner: cto
+  - role: context
+    name_template: cto-lab-context-<cto-id>
+    owner: cto
+  - role: auditor
+    name_template: cto-lab-auditor-<cto-id>
+    owner: liam
+mandatory_unique_fields:
+  - agent_name
+  - instance_id
+  - state_root
+  - memory_collection
+  - task_namespace
+  - cron_registry
+  - bot_token
+  - telegram_chat_id
+  - allowed_user_id

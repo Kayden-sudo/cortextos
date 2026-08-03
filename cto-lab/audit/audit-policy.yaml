@@ -1,0 +1,33 @@
+schema: nika-cto-lab-audit/v1
+owner: liam
+auditor_write_access_to_cto_repo: false
+cto_write_access_to_audit_store: false
+triggers:
+  - push
+  - daily_digest
+collect:
+  - commit_sha
+  - parent_sha
+  - author
+  - signature_status
+  - changed_paths
+  - diff_stats
+  - test_commands
+  - test_exit_codes
+  - coverage
+  - artifact_hashes
+  - dependency_changes
+  - migration_changes
+  - secret_scan
+  - static_analysis
+  - preview_health
+  - task_cycle_time
+  - reverts_and_rework
+  - scope_divergence
+prohibited:
+  - checkout_into_cto_active_worktree
+  - push
+  - force_push
+  - rewrite_history
+  - deploy
+  - contact_users

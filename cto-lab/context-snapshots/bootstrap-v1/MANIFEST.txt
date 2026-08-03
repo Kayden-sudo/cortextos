@@ -1,0 +1,9 @@
+schema=nika-cto-context-snapshot/v1
+snapshot_id=bootstrap-v1
+file=0001-README.md|sensitivity=public|source=/root/nika-prod/nika-brain/README.md|size=5574|sha256=8dd5165299e79a49869ff8c53077d0c0a5ededb8ffe76af169045d5a420e5cd9
+file=0002-00-start-here.md|sensitivity=internal-approved|source=/root/cortextos/cto-lab/onboarding/00-start-here.md|size=2603|sha256=8ae1edb2e4cdfab27c13d69b49a26f499cbc9b40b48ab5450cee3f87a09cc8cb
+file=0003-01-product-and-ux.md|sensitivity=internal-approved|source=/root/cortextos/cto-lab/onboarding/01-product-and-ux.md|size=3023|sha256=7f1c6b87f2389a0e5aa788c8fb4130edec43b20db84be38185ae91f0986cfe7a
+file=0004-02-system-architecture.md|sensitivity=internal-approved|source=/root/cortextos/cto-lab/onboarding/02-system-architecture.md|size=2898|sha256=d3f84ebf55c0b2ab926fde96eb3ce85cb49f60c2af556886115cccd9e5ac7598
+file=0005-03-agents-context-and-memory.md|sensitivity=internal-approved|source=/root/cortextos/cto-lab/onboarding/03-agents-context-and-memory.md|size=1942|sha256=bb6272faa3f26de8453379f22d36fdb9926aa0aa8cb9ee7c6086094845d79f75
+file=0006-04-development-and-evidence.md|sensitivity=internal-approved|source=/root/cortextos/cto-lab/onboarding/04-development-and-evidence.md|size=2194|sha256=8b78f61009b02e06f3915f1b9d506a07eee32c7d7633cea95a4377474e588e06
+file=0007-05-safety-privacy-and-consent.md|sensitivity=internal-approved|source=/root/cortextos/cto-lab/onboarding/05-safety-privacy-and-consent.md|size=1593|sha256=63c0f7a34ff8e5827308d2c859b75fffd204d30d877dd89a9e1627d3901f5668

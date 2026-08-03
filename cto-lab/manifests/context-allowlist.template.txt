@@ -1,0 +1,9 @@
+# sensitivity|absolute-source-path
+# Only public or internal-approved are accepted.
+public|/root/nika-prod/nika-brain/README.md
+internal-approved|/root/cortextos/cto-lab/onboarding/00-start-here.md
+internal-approved|/root/cortextos/cto-lab/onboarding/01-product-and-ux.md
+internal-approved|/root/cortextos/cto-lab/onboarding/02-system-architecture.md
+internal-approved|/root/cortextos/cto-lab/onboarding/03-agents-context-and-memory.md
+internal-approved|/root/cortextos/cto-lab/onboarding/04-development-and-evidence.md
+internal-approved|/root/cortextos/cto-lab/onboarding/05-safety-privacy-and-consent.md
