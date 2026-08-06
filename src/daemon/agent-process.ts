@@ -506,7 +506,9 @@ export class AgentProcess {
     if (primaryRuntime === 'claude-code' && this.providerRollbackToCodex) {
       return { runtime: 'codex-app-server', config: { ...this.config, runtime: 'codex-app-server', model: 'codex-default' }, isCapFallback: true };
     }
-    if (primaryRuntime === 'claude-code' && this.rateLimitFallbackRequested && !this.providerTargetIdentity) {
+    if (primaryRuntime === 'claude-code'
+      && (this.rateLimitFallbackRequested || this.hasDurableRateLimitFallbackIntent())
+      && !this.providerTargetIdentity) {
       return { runtime: 'codex-app-server', config: { ...this.config, runtime: 'codex-app-server', model: 'codex-default' }, isCapFallback: true };
     }
     if (primaryRuntime === 'claude-code' && this.isCapModeBothCapped()) {
@@ -594,6 +596,41 @@ export class AgentProcess {
       || text.includes('you have hit your limit')
       || text.includes('5-hour limit reached')
       || text.includes('weekly limit reached');
+  }
+
+  private rateLimitFallbackMarkerPath(): string {
+    return join(this.env.ctxRoot, 'state', this.name, '.provider-rate-limit-fallback');
+  }
+
+  private hasDurableRateLimitFallbackIntent(): boolean {
+    try {
+      return existsSync(this.rateLimitFallbackMarkerPath());
+    } catch {
+      return false;
+    }
+  }
+
+  /** Persist before spawning fallback so daemon reconstruction cannot forget it. */
+  private persistRateLimitFallbackIntent(): void {
+    const marker = this.rateLimitFallbackMarkerPath();
+    const tmp = `${marker}.${process.pid}.tmp`;
+    ensureDir(join(this.env.ctxRoot, 'state', this.name));
+    writeFileSync(tmp, `${new Date().toISOString()} explicit Claude lifecycle rate-limit rejection\n`, { mode: 0o600 });
+    renameSync(tmp, marker);
+  }
+
+  /** Clear only after the verified provider-transition release edge commits. */
+  private clearRateLimitFallbackIntent(): void {
+    this.rateLimitFallbackRequested = false;
+    try {
+      const marker = this.rateLimitFallbackMarkerPath();
+      if (existsSync(marker)) unlinkSync(marker);
+    } catch (err) {
+      // A failed clear must fail toward Codex on reconstruction, never silently
+      // return to Claude and abandon fallback continuity.
+      this.rateLimitFallbackRequested = true;
+      throw err;
+    }
   }
 
   /**
@@ -838,7 +875,7 @@ export class AgentProcess {
   releaseProviderTransition(expectedRevision: number, actor: string, hash: string): ProviderTransitionRecord {
     const released = this.providerTransition().release(expectedRevision, actor, hash);
     this.providerRollbackToCodex = false;
-    this.rateLimitFallbackRequested = false;
+    this.clearRateLimitFallbackIntent();
     this.providerTargetIdentity = null;
     return released;
   }
@@ -1015,6 +1052,14 @@ export class AgentProcess {
       && !this.capFallbackActive
       && this.detectClaudeRateLimitExit(lifecycleOutput)) {
       this.rateLimitFallbackRequested = true;
+      try {
+        this.persistRateLimitFallbackIntent();
+      } catch (err) {
+        this.log(`CAP_FALLBACK persistence failed; refusing an untracked provider transition: ${err}`);
+        this.status = 'halted';
+        this.notifyStatusChange();
+        return;
+      }
       this.log('CAP_FALLBACK: current Claude lifecycle exited on an explicit rate-limit rejection — starting Codex independently of global cap-mode.');
       this.appendCrashToRestartsLog(exitCode, 1000, 'CAP_FALLBACK');
       this.status = 'crashed';

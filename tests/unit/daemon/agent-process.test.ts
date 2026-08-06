@@ -62,6 +62,7 @@ const fsMocks = {
   readFileSync: vi.fn(),
   writeFileSync: vi.fn(),
   appendFileSync: vi.fn(),
+  renameSync: vi.fn(),
   statSync: vi.fn(),
   unlinkSync: vi.fn(),
 };
@@ -91,6 +92,7 @@ vi.mock('fs', async () => {
     get readFileSync() { return fsMocks.readFileSync; },
     get writeFileSync() { return fsMocks.writeFileSync; },
     get appendFileSync() { return fsMocks.appendFileSync; },
+    get renameSync() { return fsMocks.renameSync; },
     get statSync() { return fsMocks.statSync; },
     get unlinkSync() { return fsMocks.unlinkSync; },
   };
@@ -123,6 +125,7 @@ beforeEach(() => {
   fsMocks.readFileSync.mockReset();
   fsMocks.writeFileSync.mockReset();
   fsMocks.appendFileSync.mockReset();
+  fsMocks.renameSync.mockReset();
   fsMocks.statSync.mockReset();
   fsMocks.unlinkSync.mockReset();
 });
@@ -606,6 +609,20 @@ describe('AgentProcess - Claude cap fallback', () => {
       vi.clearAllTimers();
       vi.useRealTimers();
     }
+  });
+
+  it('reconstructs on Codex from durable per-agent fallback intent while global cap-mode is ok', async () => {
+    const marker = '/tmp/test-ctx/state/alice/.provider-rate-limit-fallback';
+    fsMocks.existsSync.mockImplementation((p: any) => String(p) === marker);
+    fsMocks.readFileSync.mockReturnValue('ok');
+
+    const reconstructed = new AgentProcess('alice', mockEnv, { runtime: 'claude-code', model: 'claude-opus-4-8' });
+    await reconstructed.start();
+
+    expect(reconstructed.getStatus().status).toBe('running');
+    expect(reconstructed.getStatus().model).toBe('codex-default');
+    expect(reconstructed.isUsingCapFallback()).toBe(true);
+    expect(mockPty.spawn).toHaveBeenCalledTimes(1);
   });
 
   it('does not attribute a stale stdout rate-limit to a healthy current lifecycle', async () => {
