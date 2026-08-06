@@ -37,7 +37,12 @@ vi.mock('../../../src/utils/org.js', () => ({
   normalizeOrgName: (_root: string, org: string) => org,
 }));
 
-const { queryKnowledgeBase, ingestKnowledgeBase } = await import('../../../src/bus/knowledge-base.js');
+const {
+  KB_READ_TIMEOUT_MS,
+  queryKnowledgeBase,
+  ingestKnowledgeBase,
+  listKnowledgeBaseCollections,
+} = await import('../../../src/bus/knowledge-base.js');
 
 // Minimal BusPaths stub — knowledge-base.ts doesn't actually USE the paths
 // object at call time, just the options/env it constructs.
@@ -178,6 +183,47 @@ describe('queryKnowledgeBase — graceful missing-config', () => {
     expect(result.results[0].content).toBe('hit');
     // Happy path emits no [kb] warning.
     expect(warnLog.filter((m) => m.includes('[kb]'))).toHaveLength(0);
+  });
+
+  it('a subprocess timeout is surfaced and never reported as a clean empty query', () => {
+    mockConfiguredKb();
+    execFileSyncMock.mockImplementation(() => {
+      throw Object.assign(new Error('spawnSync python3 ETIMEDOUT'), {
+        code: 'ETIMEDOUT',
+        killed: true,
+        signal: 'SIGTERM',
+      });
+    });
+
+    expect(() => queryKnowledgeBase(dummyPaths, 'slow query', baseOptions))
+      .toThrow(/query.*timed out after 120s/i);
+  });
+
+  it('a slow query completing inside the 120s bound succeeds', () => {
+    mockConfiguredKb();
+    execFileSyncMock.mockImplementation((_python, _argv, options) => {
+      expect((options as { timeout?: number }).timeout).toBe(KB_READ_TIMEOUT_MS);
+      return JSON.stringify({
+        results: [{ content: 'slow hit', similarity: 0.8, source: 'slow.md', type: 'markdown' }],
+      });
+    });
+
+    const result = queryKnowledgeBase(dummyPaths, 'slow but valid', baseOptions);
+
+    expect(result.total).toBe(2);
+    expect(result.results.every((entry) => entry.content === 'slow hit')).toBe(true);
+  });
+});
+
+describe('listKnowledgeBaseCollections — bounded read', () => {
+  it('uses the 120s bound and surfaces timeout as a visible nonzero-path error', () => {
+    execFileSyncMock.mockImplementation((_python, _argv, options) => {
+      expect((options as { timeout?: number }).timeout).toBe(KB_READ_TIMEOUT_MS);
+      throw Object.assign(new Error('spawnSync python3 ETIMEDOUT'), { code: 'ETIMEDOUT' });
+    });
+
+    expect(() => listKnowledgeBaseCollections('/venv/python', '/mmrag.py', {}))
+      .toThrow(/collection listing timed out after 120s/i);
   });
 });
 

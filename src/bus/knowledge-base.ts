@@ -6,6 +6,28 @@ import type { BusPaths } from '../types/index.js';
 import { normalizeOrgName } from '../utils/org.js';
 
 /**
+ * Chroma opens and counts the on-disk store before serving reads. Production
+ * stores around 1.5 GB can legitimately take longer than 30 seconds, while a
+ * bounded read still needs to fail rather than hang indefinitely.
+ */
+export const KB_READ_TIMEOUT_MS = 120_000;
+
+function isSubprocessTimeout(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const details = error as { code?: unknown; killed?: unknown; signal?: unknown };
+  return details.code === 'ETIMEDOUT' ||
+    (details.killed === true && details.signal === 'SIGTERM');
+}
+
+function timeoutError(operation: string, cause: unknown): Error {
+  return new Error(
+    `[kb] ${operation} timed out after ${KB_READ_TIMEOUT_MS / 1000}s. ` +
+    'The knowledge-base store did not finish opening within the bounded read window.',
+    { cause },
+  );
+}
+
+/**
  * Knowledge base integration — calls mmrag.py directly (cross-platform,
  * no bash dependency).  Previously wrapped kb-*.sh bash scripts.
  */
@@ -180,10 +202,13 @@ export function queryKnowledgeBase(
         '--json',
       ], {
         encoding: 'utf-8',
-        timeout: 30000,
+        timeout: KB_READ_TIMEOUT_MS,
         env,
       });
-    } catch {
+    } catch (error) {
+      if (isSubprocessTimeout(error)) {
+        throw timeoutError(`Query for collection "${col}"`, error);
+      }
       return null;
     }
   };
@@ -214,28 +239,44 @@ export function queryKnowledgeBase(
     }
   };
 
-  try {
-    let allResults: KBQueryResult[] = [];
-    let lastCollection = `shared-${org}`;
-    for (const col of collections) {
-      const output = runQuery(col);
-      allResults = allResults.concat(parseOutput(output));
-      lastCollection = col;
-    }
+  let allResults: KBQueryResult[] = [];
+  let lastCollection = `shared-${org}`;
+  for (const col of collections) {
+    const output = runQuery(col);
+    allResults = allResults.concat(parseOutput(output));
+    lastCollection = col;
+  }
 
-    if (allResults.length > 0) {
-      return {
-        results: allResults,
-        total: allResults.length,
-        query: question,
-        collection: collections.length === 1 ? lastCollection : `shared-${org}`,
-      };
-    }
-  } catch {
-    // Failed — return empty
+  if (allResults.length > 0) {
+    return {
+      results: allResults,
+      total: allResults.length,
+      query: question,
+      collection: collections.length === 1 ? lastCollection : `shared-${org}`,
+    };
   }
 
   return { results: [], total: 0, query: question, collection: `shared-${org}` };
+}
+
+/** Run the read-only collection inventory with the same bounded read policy. */
+export function listKnowledgeBaseCollections(
+  pythonPath: string,
+  mmragPath: string,
+  env: Record<string, string | undefined>,
+): void {
+  try {
+    execFileSync(pythonPath, [mmragPath, 'collections'], {
+      stdio: 'inherit',
+      timeout: KB_READ_TIMEOUT_MS,
+      env,
+    });
+  } catch (error) {
+    if (isSubprocessTimeout(error)) {
+      throw timeoutError('Collection listing', error);
+    }
+    throw error;
+  }
 }
 
 /**
