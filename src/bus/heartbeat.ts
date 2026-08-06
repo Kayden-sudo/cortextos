@@ -71,6 +71,21 @@ export function updateHeartbeat(
 ): void {
   ensureDir(paths.stateDir);
 
+  // Omitted currentTask means "do not change the binding", not "clear it".
+  // Heartbeat watchdogs and routine status updates commonly omit --task; making
+  // omission destructive caused busy agents to appear idle. An explicit empty
+  // string remains the deliberate clear operation.
+  let currentTask = options?.currentTask;
+  if (currentTask === undefined) {
+    const existingPath = join(paths.stateDir, 'heartbeat.json');
+    try {
+      const existing = JSON.parse(readFileSync(existingPath, 'utf-8')) as Partial<Heartbeat>;
+      currentTask = typeof existing.current_task === 'string' ? existing.current_task : '';
+    } catch {
+      currentTask = '';
+    }
+  }
+
   const ts = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
   const mode = options?.timezone ? detectDayNightMode(options.timezone) : detectDayNightMode('UTC');
 
@@ -79,7 +94,7 @@ export function updateHeartbeat(
     org: options?.org ?? '',
     ...(options?.displayName ? { display_name: options.displayName } : {}),
     status,
-    current_task: options?.currentTask ?? '',
+    current_task: currentTask,
     mode,
     last_heartbeat: ts,
     loop_interval: options?.loopInterval ?? '',

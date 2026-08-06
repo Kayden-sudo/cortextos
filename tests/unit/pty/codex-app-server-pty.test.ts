@@ -817,6 +817,40 @@ Reply using: cortextos bus send-telegram 7940429114 '<your reply>'
 });
 
 describe('CodexAppServerPTY thread lifecycle', () => {
+  it('queues input injected while busy and starts it only after the active turn completes', async () => {
+    requestMock.mockResolvedValue({ result: {} });
+    const pty = new CodexAppServerPTY(mockEnv, {});
+    const internals = pty as unknown as {
+      _alive: boolean;
+      _threadId: string;
+      queueTurn(input: unknown[]): void;
+      handleRpcMessage(message: unknown): void;
+    };
+    internals._alive = true;
+    internals._threadId = 'busy-thread';
+    (pty as unknown as { _rpc: { request: typeof requestMock } })._rpc = { request: requestMock };
+
+    internals.queueTurn([{ type: 'text', text: 'first', text_elements: [] }]);
+    await vi.waitFor(() => expect(requestMock).toHaveBeenCalledTimes(1));
+
+    internals.queueTurn([{ type: 'text', text: 'injected-while-busy', text_elements: [] }]);
+    expect(requestMock).toHaveBeenCalledTimes(1);
+    expect(pty.isIdle()).toBe(false);
+
+    internals.handleRpcMessage({ method: 'turn/completed', params: {} });
+    await vi.waitFor(() => expect(requestMock).toHaveBeenCalledTimes(2));
+    expect(requestMock.mock.calls[1]).toEqual([
+      'turn/start',
+      expect.objectContaining({
+        threadId: 'busy-thread',
+        input: [{ type: 'text', text: 'injected-while-busy', text_elements: [] }],
+      }),
+    ]);
+
+    internals.handleRpcMessage({ method: 'turn/completed', params: {} });
+    await vi.waitFor(() => expect(pty.isIdle()).toBe(true));
+  });
+
   it('starts a new thread in fresh mode', async () => {
     requestMock.mockResolvedValue({ result: { thread: { id: 'fresh-thread' } } });
     const pty = new CodexAppServerPTY(mockEnv, {});

@@ -3,6 +3,7 @@ import { spawnSync, execFileSync } from 'child_process';
 import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { sendMessage, checkInbox, ackInbox } from '../bus/message.js';
+import { QUEUED_DELIVERY_STATE, wakeQueuedTarget } from '../bus/dispatch.js';
 import { validateAgentName, validateTaskId } from '../utils/validate.js';
 import { createTask, updateTask, completeTask, claimTask, readTaskAudit, checkTaskDependencies, compactTasks, listTasks, checkStaleTasks, archiveTasks, checkHumanTasks } from '../bus/task.js';
 import { saveOutput } from '../bus/save-output.js';
@@ -70,12 +71,13 @@ export const busCommand = new Command('bus')
 
 busCommand
   .command('send-message')
+  .description('Durably queue an agent message and best-effort wake its checker; the returned ID is an enqueue receipt, not proof of read/turn start')
   .argument('<to>', 'Target agent')
   .argument('<priority>', 'Message priority (urgent, high, normal, low)')
   .argument('<text>', 'Message text')
   .argument('[reply-to]', 'Reply to message ID (optional positional form)')
   .option('--reply-to <id>', 'Reply to message ID')
-  .action((to: string, priority: string, text: string, replyToArg: string | undefined, opts: { replyTo?: string }) => {
+  .action(async (to: string, priority: string, text: string, replyToArg: string | undefined, opts: { replyTo?: string }) => {
     // Accept reply-to as either positional arg or --reply-to flag (P2 fix #9)
     const effectiveReplyTo = opts.replyTo ?? replyToArg;
     const validPriorities: Priority[] = ['urgent', 'high', 'normal', 'low'];
@@ -116,8 +118,20 @@ busCommand
     }
 
     const msgId = sendMessage(paths, env.agentName, to, priority as Priority, text, effectiveReplyTo);
+    const wakeAcknowledged = await wakeQueuedTarget(
+      new IPCClient(env.instanceId),
+      to,
+      'cortextos bus send-message',
+    );
     try {
-      logEvent(paths, env.agentName, env.org, 'message', 'agent_message_sent', 'info', JSON.stringify({ to, priority, msg_id: msgId, reply_to: effectiveReplyTo ?? null }));
+      logEvent(paths, env.agentName, env.org, 'message', 'agent_message_sent', 'info', JSON.stringify({
+        to,
+        priority,
+        msg_id: msgId,
+        reply_to: effectiveReplyTo ?? null,
+        delivery_state: QUEUED_DELIVERY_STATE,
+        wake_acknowledged: wakeAcknowledged,
+      }));
     } catch { /* non-fatal */ }
     console.log(msgId);
   });
@@ -154,7 +168,7 @@ busCommand
   .option('--needs-approval', 'Require human approval before execution')
   .option('--blocked-by <ids>', 'Comma-separated task IDs that must complete before this task can progress')
   .option('--blocks <ids>', 'Comma-separated task IDs that this new task will block (symmetric reverse edge)')
-  .action((title: string, opts: { desc?: string; assignee?: string; priority: string; project?: string; needsApproval?: boolean; blockedBy?: string; blocks?: string }) => {
+  .action(async (title: string, opts: { desc?: string; assignee?: string; priority: string; project?: string; needsApproval?: boolean; blockedBy?: string; blocks?: string }) => {
     const env = resolveEnv();
     const paths = resolvePaths(env.agentName, env.instanceId, env.org);
     const parseList = (raw?: string) => (raw ? raw.split(',').map(s => s.trim()).filter(Boolean) : []);
@@ -174,6 +188,11 @@ busCommand
       const desc = opts.desc ? ` — ${opts.desc.slice(0, 120)}` : '';
       sendMessage(assigneePaths, env.agentName, opts.assignee, 'normal',
         `Task assigned: [${opts.priority}] ${title}${desc} (id: ${taskId})`);
+      await wakeQueuedTarget(
+        new IPCClient(env.instanceId),
+        opts.assignee,
+        'cortextos bus create-task assignment',
+      );
     }
   });
 
@@ -1575,7 +1594,7 @@ busCommand
   .description('Send urgent signal to another agent for immediate delivery via fast-checker')
   .argument('<agent>', 'Target agent name')
   .argument('<message>', 'Urgent message text')
-  .action((targetAgent: string, message: string) => {
+  .action(async (targetAgent: string, message: string) => {
     const { mkdirSync, writeFileSync } = require('fs');
     const { join } = require('path');
     const env = resolveEnv();
@@ -1596,6 +1615,15 @@ busCommand
     try {
       sendMessage(paths, env.agentName, targetAgent, 'urgent', message);
     } catch { /* signal already written */ }
+
+    // The urgent signal file is written first and remains the immediate durable
+    // path. Wake is best-effort latency only; failure leaves both durable signal
+    // and inbox message intact for the normal checker poll.
+    await wakeQueuedTarget(
+      new IPCClient(env.instanceId),
+      targetAgent,
+      'cortextos bus notify-agent',
+    );
 
     console.log(`Signal sent to ${targetAgent}`);
   });

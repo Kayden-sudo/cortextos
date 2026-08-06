@@ -299,6 +299,35 @@ describe('FastChecker', () => {
     });
   });
 
+  describe('inbox injection observability', () => {
+    it('does not report a queued inbox injection as active execution', async () => {
+      vi.useFakeTimers();
+      try {
+        const agent = createMockAgent();
+        const checker = new FastChecker(agent, paths, '/tmp/framework');
+        writeFileSync(join(paths.inbox, '2-1785970000000-from-sender-proof.json'), JSON.stringify({
+          id: '1785970000000-sender-proof',
+          from: 'sender',
+          to: 'test-agent',
+          priority: 'normal',
+          timestamp: '2026-08-06T00:00:00.000Z',
+          text: 'queued while provider may be busy',
+          reply_to: null,
+        }));
+
+        const cycle = (checker as any).pollCycle() as Promise<void>;
+        await vi.advanceTimersByTimeAsync(5000);
+        await cycle;
+
+        expect(agent.injectMessage).toHaveBeenCalledOnce();
+        expect((checker as any).lastMessageInjectedAt).toBe(0);
+        expect(checker.isAgentActive()).toBe(false);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
   describe('sendTyping (via pollCycle)', () => {
     it('is rate-limited to 4 second intervals', async () => {
       const agent = createMockAgent();
