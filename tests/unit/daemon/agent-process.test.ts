@@ -10,6 +10,7 @@ const mockPty = {
   getPid: vi.fn().mockReturnValue(12345),
   isAlive: vi.fn().mockReturnValue(true),
   isIdle: vi.fn().mockReturnValue(true),
+  getOutputBuffer: vi.fn().mockReturnValue({ getRecent: () => '' }),
   onExit: vi.fn().mockImplementation((cb: (exitCode: number, signal?: number) => void) => {
     capturedOnExit = cb;
   }),
@@ -115,6 +116,7 @@ beforeEach(() => {
   mockPty.isAlive.mockClear();
   mockPty.isAlive.mockReturnValue(true);
   mockPty.isIdle.mockReset().mockReturnValue(true);
+  mockPty.getOutputBuffer.mockReset().mockReturnValue({ getRecent: () => '' });
   mockPty.onExit.mockClear();
   mockInjectMessage.mockClear();
   fsMocks.existsSync.mockReset().mockReturnValue(false);
@@ -585,6 +587,45 @@ describe('AgentProcess - Claude cap fallback', () => {
       vi.clearAllTimers();
       vi.useRealTimers();
     }
+  });
+
+  it('falls back per-agent on current-lifecycle rate rejection while global cap-mode is ok', async () => {
+    vi.useFakeTimers();
+    try {
+      const ap = new AgentProcess('alice', mockEnv, { runtime: 'claude-code', crash_window: { seconds: 300, max_crashes: 1 } });
+      await ap.start();
+      setCapMode(false);
+      mockPty.getOutputBuffer.mockReturnValue({ getRecent: () => 'API Error: rate_limit_error: usage limit reached' });
+      capturedOnExit!(1, 0);
+      expect(ap.getStatus().crashCount).toBe(0);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(ap.getStatus().status).toBe('running');
+      expect(ap.getStatus().model).toBe('codex-default');
+      expect(ap.isUsingCapFallback()).toBe(true);
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not attribute a stale stdout rate-limit to a healthy current lifecycle', async () => {
+    const ap = new AgentProcess('alice', mockEnv, { runtime: 'claude-code' });
+    mockPty.getOutputBuffer.mockReturnValue({ getRecent: () => 'ordinary current lifecycle output' });
+    await ap.start();
+    capturedOnExit!(1, 0);
+    expect(ap.isUsingCapFallback()).toBe(false);
+    expect(ap.getStatus().status).toBe('crashed');
+    expect(ap.getStatus().crashCount).toBe(1);
+  });
+
+  it('does not disrupt a healthy in-flight Claude turn or treat a percentage warning as exhaustion', async () => {
+    const ap = new AgentProcess('alice', mockEnv, { runtime: 'claude-code' });
+    await ap.start();
+    mockPty.isIdle.mockReturnValue(false);
+    mockPty.getOutputBuffer.mockReturnValue({ getRecent: () => 'You have used 94% of your weekly limit' });
+    expect(ap.getStatus().status).toBe('running');
+    expect(ap.isUsingCapFallback()).toBe(false);
+    expect(mockPty.kill).not.toHaveBeenCalled();
   });
 
   it('ASSERT 4b: NOT-capped crash recovers normally (cap-park does not break crash recovery)', async () => {

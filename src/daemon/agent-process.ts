@@ -29,6 +29,7 @@ export class AgentProcess {
   private activeRuntime: NonNullable<AgentConfig['runtime']>;
   private activeModel: string | undefined;
   private capFallbackActive: boolean = false;
+  private rateLimitFallbackRequested: boolean = false;
   private providerRollbackToCodex: boolean = false;
   private providerTargetIdentity: string | null = null;
   private pty: AgentPTY | CodexAppServerPTY | null = null;
@@ -505,6 +506,9 @@ export class AgentProcess {
     if (primaryRuntime === 'claude-code' && this.providerRollbackToCodex) {
       return { runtime: 'codex-app-server', config: { ...this.config, runtime: 'codex-app-server', model: 'codex-default' }, isCapFallback: true };
     }
+    if (primaryRuntime === 'claude-code' && this.rateLimitFallbackRequested && !this.providerTargetIdentity) {
+      return { runtime: 'codex-app-server', config: { ...this.config, runtime: 'codex-app-server', model: 'codex-default' }, isCapFallback: true };
+    }
     if (primaryRuntime === 'claude-code' && this.isCapModeBothCapped()) {
       return {
         runtime: 'codex-app-server',
@@ -578,6 +582,18 @@ export class AgentProcess {
       return true;
     }
     return false;
+  }
+
+  /** Match only explicit provider rejection from the current PTY lifecycle. */
+  private detectClaudeRateLimitExit(currentLifecycleOutput: string): boolean {
+    const text = currentLifecycleOutput.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').toLowerCase();
+    return text.includes('rate_limit_error')
+      || text.includes('too many requests')
+      || text.includes('usage limit reached')
+      || text.includes("you've hit your limit")
+      || text.includes('you have hit your limit')
+      || text.includes('5-hour limit reached')
+      || text.includes('weekly limit reached');
   }
 
   /**
@@ -822,6 +838,7 @@ export class AgentProcess {
   releaseProviderTransition(expectedRevision: number, actor: string, hash: string): ProviderTransitionRecord {
     const released = this.providerTransition().release(expectedRevision, actor, hash);
     this.providerRollbackToCodex = false;
+    this.rateLimitFallbackRequested = false;
     this.providerTargetIdentity = null;
     return released;
   }
@@ -889,6 +906,10 @@ export class AgentProcess {
     // Used by the image-poison auto-recovery check below — reads the log
     // file so this works even if the PTY buffer has already been GC'd.
     const recentOutput = this.tailStdoutLog(16384);
+    const exitingRuntime = this.activeRuntime;
+    // Lifecycle-local buffer prevents a stale rate-limit line in append-only
+    // stdout.log from being attributed to this exit.
+    const lifecycleOutput = this.pty?.getOutputBuffer().getRecent() ?? '';
 
     this.pty = null;
     this.clearSessionTimer();
@@ -983,6 +1004,26 @@ export class AgentProcess {
           this.start().catch(err => this.log(`Image-poison restart failed: ${err}`));
         }
       }, 5000);
+      return;
+    }
+
+    // A single Claude session can be exhausted while global cap-mode remains
+    // `ok`. Treat its explicit provider rejection as fallback, not a crash.
+    // This precedes both crash budgets, so it also recovers instead of halting.
+    if (exitingRuntime === 'claude-code'
+      && this.isClaudePrimary()
+      && !this.capFallbackActive
+      && this.detectClaudeRateLimitExit(lifecycleOutput)) {
+      this.rateLimitFallbackRequested = true;
+      this.log('CAP_FALLBACK: current Claude lifecycle exited on an explicit rate-limit rejection — starting Codex independently of global cap-mode.');
+      this.appendCrashToRestartsLog(exitCode, 1000, 'CAP_FALLBACK');
+      this.status = 'crashed';
+      this.notifyStatusChange();
+      setTimeout(() => {
+        if (this.status === 'crashed') {
+          this.start().catch(err => this.log(`Per-agent Codex fallback start failed: ${err}`));
+        }
+      }, 1000);
       return;
     }
 
