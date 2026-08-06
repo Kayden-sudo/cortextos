@@ -875,8 +875,12 @@ export class AgentProcess {
   releaseProviderTransition(expectedRevision: number, actor: string, hash: string): ProviderTransitionRecord {
     const released = this.providerTransition().release(expectedRevision, actor, hash);
     this.providerRollbackToCodex = false;
-    this.clearRateLimitFallbackIntent();
+    // Clear the target override before fallible marker cleanup. If unlink
+    // fails, clearRateLimitFallbackIntent restores the latch and throws; any
+    // subsequent start on this same object must then select Codex exactly as a
+    // reconstructed object with the retained marker would.
     this.providerTargetIdentity = null;
+    this.clearRateLimitFallbackIntent();
     return released;
   }
 

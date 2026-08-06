@@ -45,10 +45,12 @@ vi.mock('../../../src/bus/reminders.js', () => ({
 }));
 
 const mockTransitionRequest = vi.fn().mockReturnValue({ transition_id: 'transition-1' });
+const mockTransitionRelease = vi.fn().mockReturnValue({ phase: 'released' });
 vi.mock('../../../src/daemon/provider-transition.js', () => ({
   ProviderTransitionCheckpoint: class {
     read() { return null; }
     request(input: unknown) { return mockTransitionRequest(input); }
+    release(...args: unknown[]) { return mockTransitionRelease(...args); }
     promptBlock() { return ''; }
   },
 }));
@@ -121,6 +123,7 @@ beforeEach(() => {
   mockPty.getOutputBuffer.mockReset().mockReturnValue({ getRecent: () => '' });
   mockPty.onExit.mockClear();
   mockInjectMessage.mockClear();
+  mockTransitionRelease.mockClear();
   fsMocks.existsSync.mockReset().mockReturnValue(false);
   fsMocks.readFileSync.mockReset();
   fsMocks.writeFileSync.mockReset();
@@ -623,6 +626,22 @@ describe('AgentProcess - Claude cap fallback', () => {
     expect(reconstructed.getStatus().model).toBe('codex-default');
     expect(reconstructed.isUsingCapFallback()).toBe(true);
     expect(mockPty.spawn).toHaveBeenCalledTimes(1);
+  });
+
+  it('same-object restart stays on Codex when verified-release marker cleanup fails', async () => {
+    const marker = '/tmp/test-ctx/state/alice/.provider-rate-limit-fallback';
+    fsMocks.existsSync.mockImplementation((p: any) => String(p) === marker);
+    fsMocks.unlinkSync.mockImplementation((p: any) => {
+      if (String(p) === marker) throw new Error('simulated unlink failure');
+    });
+    const ap = new AgentProcess('alice', mockEnv, { runtime: 'claude-code', model: 'claude-opus-4-8' });
+    (ap as any).providerTargetIdentity = 'verified-target-session';
+    expect(() => ap.releaseProviderTransition(7, 'sam', 'checkpoint-hash')).toThrow('simulated unlink failure');
+    expect((ap as any).providerTargetIdentity).toBeNull();
+
+    await ap.start();
+    expect(ap.getStatus().model).toBe('codex-default');
+    expect(ap.isUsingCapFallback()).toBe(true);
   });
 
   it('does not attribute a stale stdout rate-limit to a healthy current lifecycle', async () => {
