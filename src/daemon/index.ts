@@ -5,6 +5,7 @@ import { spawnSync } from 'child_process';
 import { join } from 'path';
 import { homedir } from 'os';
 import { ensureDir } from '../utils/atomic.js';
+import { ChangeNotificationService } from './change-notification-service.js';
 
 // Each fast-checker registers a process-level SIGUSR1 handler (see
 // fast-checker.ts:102). With >10 active agents the default Node listener cap
@@ -222,6 +223,7 @@ class Daemon {
   private ipcServer: IPCServer | null = null;
   private instanceId: string;
   private ctxRoot: string;
+  private changeNotificationService: ChangeNotificationService | null = null;
 
   constructor() {
     this.instanceId = process.env.CTX_INSTANCE_ID || 'default';
@@ -263,6 +265,20 @@ class Daemon {
     this.ipcServer = new IPCServer(this.agentManager, this.instanceId);
     await this.ipcServer.start();
 
+    // Optional, daemon-owned ingress. Disabled unless all trust inputs are
+    // explicitly provisioned; importing the module never starts a listener.
+    if (process.env.CTX_CHANGE_NOTIFICATION_ENABLED === '1') {
+      const required=(name:string):string=>{const value=process.env[name];if(!value)throw new Error(`missing ${name}`);return value;};
+      this.changeNotificationService=new ChangeNotificationService({
+        root:join(this.ctxRoot,'state','change-notification-receiver'),
+        nikaInbox:join(this.ctxRoot,'inbox','nika'),
+        trust:{gatewayKeyId:required('CTX_CHANGE_GATEWAY_KEY_ID'),gatewayPublicKey:required('CTX_CHANGE_GATEWAY_PUBLIC_KEY'),reviewKeyId:required('CTX_CHANGE_REVIEW_KEY_ID'),reviewPublicKey:required('CTX_CHANGE_REVIEW_PUBLIC_KEY')},
+        signingKey:required('CTX_CHANGE_BUS_SIGNING_KEY'),
+      });
+      this.changeNotificationService.start();
+      console.log('[daemon] Change notification receiver enabled');
+    }
+
     // Discover and start agents
     await this.agentManager.discoverAndStart();
 
@@ -281,6 +297,7 @@ class Daemon {
       if (this.ipcServer) {
         this.ipcServer.stop();
       }
+      this.changeNotificationService?.stop();
       // Clean up PID file
       try {
         const { unlinkSync } = require('fs');
@@ -339,6 +356,7 @@ class Daemon {
       if (this.ipcServer) {
         this.ipcServer.stop();
       }
+      this.changeNotificationService?.stop();
       try {
         const { unlinkSync } = require('fs');
         unlinkSync(pidFile);
