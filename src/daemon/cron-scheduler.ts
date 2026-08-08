@@ -32,6 +32,7 @@ import { readCronsWithStatus, updateCron } from '../bus/crons.js';
 import type { CronDefinition } from '../types/index.js';
 import { appendExecutionLog } from './cron-execution-log.js';
 import type { AgentThrottleMode } from './throttle.js';
+import { scheduleCronOutcome, advanceCronOutcome } from './cron-outcome.js';
 
 // ---------------------------------------------------------------------------
 // Cron expression parser — no external deps.
@@ -176,19 +177,14 @@ async function fireWithRetry(
   onFire: (c: CronDefinition) => Promise<void> | void,
   logger: (msg: string) => void,
 ): Promise<boolean> {
+  const ctxRoot = process.env.CTX_ROOT ?? process.cwd();
+  const outcome = scheduleCronOutcome(ctxRoot, agentName, cron);
   const maxAttempts = RETRY_DELAYS_MS.length + 1; // 4 attempts total
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const start = Date.now();
     try {
-      await Promise.resolve(onFire(cron));
-      appendExecutionLog(agentName, {
-        ts: new Date().toISOString(),
-        cron: cron.name,
-        status: 'fired',
-        attempt: attempt + 1,
-        duration_ms: Date.now() - start,
-        error: null,
-      });
+      await Promise.resolve(onFire({ ...cron, prompt: `[CRON OUTCOME ${outcome.outcome_id}] ${cron.prompt ?? ''}` }));
+      advanceCronOutcome(ctxRoot, agentName, outcome.outcome_id, 'injected', `attempt:${attempt + 1}`);
       return true;
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);

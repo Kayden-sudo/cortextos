@@ -18,6 +18,7 @@ import { TelegramPoller } from '../telegram/poller.js';
 import { resolvePaths } from '../utils/paths.js';
 import { resolveEnv } from '../utils/env.js';
 import { recordInboundTelegram, cacheLastSent, logOutboundMessage, buildRecentHistory } from '../telegram/logging.js';
+import { deliverControlPlaneTelegramReceipt } from './control-plane-telegram-receipt.js';
 import { collectTelegramCommands, registerTelegramCommands } from '../bus/metrics.js';
 import { stripControlChars } from '../utils/validate.js';
 import { processMediaMessage } from '../telegram/media.js';
@@ -968,6 +969,23 @@ export class AgentManager {
         // agents — the JSONL had the data but it never reached the
         // event log.
         recordInboundTelegram(paths, this.ctxRoot, name, resolvedOrg, from, msg, log);
+
+        // Provider-independent outage receipt. This path uses TelegramAPI
+        // directly and therefore remains available when the LLM turn cannot
+        // run. Healthy agents emit nothing; fallback/blocked agents persist an
+        // at-most-once receipt before attempting the direct send.
+        const deliveryState = agentEntry?.process.getCapacityDeliveryState() ?? 'healthy';
+        if (telegramApi && effectiveChatId && deliveryState !== 'healthy') {
+          const kind = deliveryState === 'blocked' ? 'capacity_blocked' : 'received_on_fallback';
+          const receiptText = deliveryState === 'blocked'
+            ? `${name}: message received, but no provider is currently available. Your message is queued durably; no action has been claimed.`
+            : `${name}: message received while the primary provider is capacity-limited. Processing continues on the configured fallback.`;
+          void deliverControlPlaneTelegramReceipt({
+            ctxRoot: this.ctxRoot, agent: name, api: telegramApi,
+            chatId: String(effectiveChatId), sourceMessageId: String(msg.message_id), kind, text: receiptText,
+          }).then((receipt) => log(`control-plane Telegram receipt ${receipt.id} ${receipt.state}`))
+            .catch((err) => log(`control-plane Telegram receipt persistence failed: ${err}`));
+        }
 
         // Check for media messages (photo, document, voice, audio, video, video_note)
         const isMedia = !!(msg.photo || msg.document || msg.voice || msg.audio || msg.video || msg.video_note);

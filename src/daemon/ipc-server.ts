@@ -9,6 +9,7 @@ import type { ExecutionLogStatusFilter } from '../bus/crons.js';
 import { nextFireFromCron } from './cron-scheduler.js';
 import { parseDurationMs } from '../bus/cron-state.js';
 import { computeHealth, aggregateFleetHealth } from '../utils/cron-health.js';
+import { advanceCronOutcome, type CronOutcomeStage } from './cron-outcome.js';
 
 const WORKER_NAME_REGEX = /^[a-z0-9_-]+$/;
 
@@ -816,6 +817,24 @@ export class IPCServer {
           } else {
             const page = getExecutionLogPage(execAgent, execCronName, execLimit, execOffset, execStatusFilter);
             response = { success: true, data: page };
+          }
+          break;
+        }
+
+        case 'cron-outcome-receipt': {
+          const receiptAgent = request.agent;
+          const outcomeId = request.data?.outcomeId as string | undefined;
+          const stage = request.data?.stage as Exclude<CronOutcomeStage, 'scheduled' | 'injected'> | undefined;
+          const evidence = request.data?.evidence as string | undefined;
+          if (!receiptAgent || !outcomeId || !stage || !evidence
+            || !['consumed', 'action_receipt', 'user_receipt'].includes(stage)) {
+            response = { success: false, error: 'cron-outcome-receipt requires agent, outcomeId, stage, and evidence', code: 'INVALID_INPUT' };
+          } else if (request.source !== 'cortextos bus cron-outcome-receipt') {
+            response = { success: false, error: 'cron-outcome-receipt requires the dedicated bus command' };
+          } else {
+            const record = advanceCronOutcome(process.env.CTX_ROOT ?? process.cwd(), receiptAgent, outcomeId, stage, evidence);
+            invalidateFleetHealthCache();
+            response = { success: true, data: record };
           }
           break;
         }

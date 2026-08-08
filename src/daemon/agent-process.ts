@@ -30,6 +30,9 @@ export class AgentProcess {
   private activeModel: string | undefined;
   private capFallbackActive: boolean = false;
   private rateLimitFallbackRequested: boolean = false;
+  private capacityFallbackInProgress: boolean = false;
+  private capacityBlocker: string | null = null;
+  private capacityRecoveryRollback: { runtime: 'claude-code' | 'codex-app-server'; model?: string; requested_at?: string } | null = null;
   private providerRollbackToCodex: boolean = false;
   private providerTargetIdentity: string | null = null;
   private pty: AgentPTY | CodexAppServerPTY | null = null;
@@ -179,6 +182,11 @@ export class AgentProcess {
     if (this.activeRuntime === 'codex-app-server' && this.telegramApi && this.telegramChatId) {
       (this.pty as CodexAppServerPTY).setTelegramHandle(this.telegramApi, this.telegramChatId);
     }
+    if (this.activeRuntime === 'codex-app-server') {
+      (this.pty as CodexAppServerPTY).onCapacityExhausted((evidence) => {
+        void this.handleAuthoritativeCapacityRejection('codex-app-server', evidence);
+      });
+    }
 
     // BUG-011 fix: create a fresh exit signal for this run. resolveExit is
     // called from the onExit handler below; stop() awaits exitPromise to
@@ -217,6 +225,7 @@ export class AgentProcess {
         return;
       }
       this.status = 'running';
+      this.capacityRecoveryRollback = null;
       this.sessionStart = new Date();
       this.log(`Running (pid: ${this.pty.getPid()})`);
 
@@ -236,6 +245,26 @@ export class AgentProcess {
       this.notifyStatusChange();
     } catch (err) {
       this.log(`Failed to start: ${err}`);
+      if (this.capacityRecoveryRollback) {
+        const rollback = this.capacityRecoveryRollback;
+        this.capacityRecoveryRollback = null;
+        try {
+          this.persistCapacityFallbackIntent(rollback.runtime, rollback.model, `authoritative recovery target start failed: ${err}`);
+          this.log(`CAPACITY_RECOVERY_ROLLBACK: recovered primary failed to start; restoring ${rollback.runtime} fallback intent.`);
+          this.status = 'crashed';
+          this.notifyStatusChange();
+          setTimeout(() => {
+            if (this.status === 'crashed') this.start().catch(startErr => this.log(`Capacity rollback start failed: ${startErr}`));
+          }, 1000);
+          return;
+        } catch (persistErr) {
+          this.capacityBlocker = `capacity recovery rollback persistence failed: ${persistErr}`;
+          this.log(`CAPACITY_RECOVERY_ROLLBACK failed closed: ${persistErr}`);
+          this.status = 'halted';
+          this.notifyStatusChange();
+          return;
+        }
+      }
       this.status = 'crashed';
       this.notifyStatusChange();
     }
@@ -490,6 +519,11 @@ export class AgentProcess {
     return this.activeRuntime;
   }
 
+  getCapacityDeliveryState(): 'healthy' | 'fallback' | 'blocked' {
+    if (this.capacityBlocker) return 'blocked';
+    return this.capacityFallbackInProgress || this.readCapacityFallbackIntent() ? 'fallback' : 'healthy';
+  }
+
   // --- Private methods ---
 
   /**
@@ -503,6 +537,23 @@ export class AgentProcess {
     isCapFallback: boolean;
   } {
     const primaryRuntime = this.config.runtime || 'claude-code';
+    const durableCapacityFallback = this.readCapacityFallbackIntent();
+    if (durableCapacityFallback) {
+      if (this.hasAuthoritativePrimaryRecovery(primaryRuntime, durableCapacityFallback.requested_at)) {
+        try {
+          unlinkSync(this.capacityFallbackMarkerPath());
+          this.capacityRecoveryRollback = durableCapacityFallback;
+          return { runtime: primaryRuntime, config: this.config, isCapFallback: false };
+        } catch (err) {
+          this.log(`CAPACITY_RECOVERY marker clear failed; remaining on fallback: ${err}`);
+        }
+      }
+      return {
+        runtime: durableCapacityFallback.runtime,
+        config: { ...this.config, runtime: durableCapacityFallback.runtime, model: durableCapacityFallback.model },
+        isCapFallback: true,
+      };
+    }
     if (primaryRuntime === 'claude-code' && this.providerRollbackToCodex) {
       return { runtime: 'codex-app-server', config: { ...this.config, runtime: 'codex-app-server', model: 'codex-default' }, isCapFallback: true };
     }
@@ -527,6 +578,66 @@ export class AgentProcess {
       config: this.config,
       isCapFallback: false,
     };
+  }
+
+  private capacityFallbackMarkerPath(): string {
+    return join(this.env.ctxRoot, 'state', this.name, '.provider-capacity-fallback.json');
+  }
+
+  private readCapacityFallbackIntent(): { runtime: 'claude-code' | 'codex-app-server'; model?: string; requested_at?: string } | null {
+    try {
+      const parsed = JSON.parse(readFileSync(this.capacityFallbackMarkerPath(), 'utf8')) as Record<string, unknown>;
+      const runtime = parsed.runtime;
+      if (runtime !== 'claude-code' && runtime !== 'codex-app-server') return null;
+      return {
+        runtime,
+        model: typeof parsed.model === 'string' ? parsed.model : undefined,
+        requested_at: typeof parsed.requested_at === 'string' ? parsed.requested_at : undefined,
+      };
+    } catch { return null; }
+  }
+
+  /** Recovery is accepted only from a fresh, bounded live-authenticated probe. */
+  private hasAuthoritativePrimaryRecovery(primaryRuntime: NonNullable<AgentConfig['runtime']>, fallbackRequestedAt?: string): boolean {
+    if (primaryRuntime === 'hermes' || !fallbackRequestedAt) return false;
+    try {
+      const path = join(this.env.ctxRoot, 'state', 'provider-capacity', `${primaryRuntime}.json`);
+      const sentinel = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>;
+      if (sentinel.runtime !== primaryRuntime || sentinel.status !== 'available' || sentinel.probe !== 'live_authenticated_request') return false;
+      const observed = Date.parse(String(sentinel.observed_at ?? ''));
+      const expires = Date.parse(String(sentinel.expires_at ?? ''));
+      return Number.isFinite(observed) && Number.isFinite(expires)
+        && observed > Date.parse(fallbackRequestedAt) && expires > Date.now();
+    } catch { return false; }
+  }
+
+  private persistCapacityFallbackIntent(runtime: 'claude-code' | 'codex-app-server', model: string | undefined, evidence: string): void {
+    const marker = this.capacityFallbackMarkerPath();
+    const tmp = `${marker}.${process.pid}.tmp`;
+    ensureDir(join(this.env.ctxRoot, 'state', this.name));
+    writeFileSync(tmp, `${JSON.stringify({ runtime, model, from_runtime: this.activeRuntime, evidence_sha256: createHash('sha256').update(evidence).digest('hex'), requested_at: new Date().toISOString() })}\n`, { mode: 0o600 });
+    renameSync(tmp, marker);
+  }
+
+  private async handleAuthoritativeCapacityRejection(runtime: 'codex-app-server', evidence: string): Promise<void> {
+    const policy = this.config.provider_capacity_fallback;
+    if (this.capacityFallbackInProgress || this.activeRuntime !== runtime || !policy || policy.runtime === runtime) return;
+    this.capacityFallbackInProgress = true;
+    try {
+      this.persistCapacityFallbackIntent(policy.runtime, policy.model, evidence);
+      this.log(`CAPACITY_FALLBACK: authoritative ${runtime} usage-limit rejection; switching to ${policy.runtime} without changing configured primary.`);
+      this.appendCrashToRestartsLog(0, 0, 'CAPACITY_FALLBACK');
+      await this.stop();
+      this.status = 'stopped';
+      await this.start();
+    } catch (err) {
+      this.log(`CAPACITY_FALLBACK failed closed: ${err}`);
+      this.capacityBlocker = `provider fallback failed: ${err instanceof Error ? err.message : String(err)}`;
+      this.status = 'halted';
+      this.notifyStatusChange();
+    } finally {
+      this.capacityFallbackInProgress = false;
+    }
   }
 
   /** True when this agent's configured primary runtime consumes Claude OAuth. */
@@ -1517,7 +1628,7 @@ export class AgentProcess {
   private appendCrashToRestartsLog(
     exitCode: number,
     backoffMs: number,
-    kind: 'CRASH' | 'HALTED' | 'CRASH_LOOP' | 'IMAGE_POISON_RECOVERY' | 'GARBLE_WEDGE_RECOVERY' | 'CAP_PARK' | 'CAP_FALLBACK' | 'CAP_RECOVERY',
+    kind: 'CRASH' | 'HALTED' | 'CRASH_LOOP' | 'IMAGE_POISON_RECOVERY' | 'GARBLE_WEDGE_RECOVERY' | 'CAP_PARK' | 'CAP_FALLBACK' | 'CAPACITY_FALLBACK' | 'CAP_RECOVERY',
   ): void {
     try {
       const logDir = join(this.env.ctxRoot, 'logs', this.name);

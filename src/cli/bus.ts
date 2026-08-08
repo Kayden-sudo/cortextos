@@ -2274,6 +2274,31 @@ busCommand
     console.log('');
   });
 
+busCommand
+  .command('cron-outcome-receipt')
+  .description('Record consumed/action/user evidence for one durable cron outcome')
+  .argument('<outcome-id>', 'Outcome UUID embedded in the cron injection')
+  .argument('<stage>', 'consumed | action_receipt | user_receipt')
+  .argument('<evidence>', 'Stable provider/action/Telegram receipt identity')
+  .option('--agent <name>', 'Owning agent (defaults to CTX_AGENT_NAME)')
+  .action(async (outcomeId: string, stage: string, evidence: string, opts: { agent?: string }) => {
+    const agent = opts.agent || process.env.CTX_AGENT_NAME;
+    if (!agent) throw new Error('agent required via --agent or CTX_AGENT_NAME');
+    validateAgentName(agent);
+    if (!['consumed', 'action_receipt', 'user_receipt'].includes(stage)) {
+      throw new Error('stage must be consumed, action_receipt, or user_receipt');
+    }
+    const env = resolveEnv();
+    const ipc = new IPCClient(env.instanceId);
+    const resp = await ipc.send({
+      type: 'cron-outcome-receipt', agent,
+      data: { outcomeId, stage, evidence },
+      source: 'cortextos bus cron-outcome-receipt',
+    });
+    if (!resp.success) throw new Error(resp.error || 'cron outcome receipt failed');
+    console.log(JSON.stringify(resp.data, null, 2));
+  });
+
 // ---------------------------------------------------------------------------
 // migrate-crons — Subtask 2.2: Manual one-shot migration command
 // ---------------------------------------------------------------------------

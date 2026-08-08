@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 // Capture the PTY exit handler so tests can simulate exits at controlled times
 let capturedOnExit: ((exitCode: number, signal?: number) => void) | null = null;
+let capturedCapacityExhausted: ((evidence: string) => void) | null = null;
 
 const mockPty = {
   spawn: vi.fn().mockResolvedValue(undefined),
@@ -13,6 +14,9 @@ const mockPty = {
   getOutputBuffer: vi.fn().mockReturnValue({ getRecent: () => '' }),
   onExit: vi.fn().mockImplementation((cb: (exitCode: number, signal?: number) => void) => {
     capturedOnExit = cb;
+  }),
+  onCapacityExhausted: vi.fn().mockImplementation((cb: (evidence: string) => void) => {
+    capturedCapacityExhausted = cb;
   }),
 };
 
@@ -114,6 +118,7 @@ const mockEnv = {
 
 beforeEach(() => {
   capturedOnExit = null;
+  capturedCapacityExhausted = null;
   mockPty.spawn.mockClear();
   mockPty.kill.mockClear();
   mockPty.write.mockClear();
@@ -724,5 +729,80 @@ describe('AgentProcess - Claude cap fallback', () => {
     await ap.resumeFromPark(); // running, not parked
     expect(mockPty.spawn.mock.calls.length).toBe(spawnsBefore);
     expect(ap.getStatus().status).toBe('running');
+  });
+});
+
+describe('AgentProcess - cross-provider capacity fallback', () => {
+  it('persists authoritative Codex rejection before stopping the primary', async () => {
+    const ap = new AgentProcess('alice', mockEnv, {
+      runtime: 'codex-app-server',
+      model: 'gpt-primary',
+      provider_capacity_fallback: { runtime: 'claude-code', model: 'claude-fallback' },
+    });
+    await ap.start();
+    expect(capturedCapacityExhausted).not.toBeNull();
+
+    capturedCapacityExhausted!('{"code":"usage_limit_reached"}');
+    await Promise.resolve();
+
+    const marker = '/tmp/test-ctx/state/alice/.provider-capacity-fallback.json';
+    expect(fsMocks.writeFileSync).toHaveBeenCalledWith(
+      expect.stringContaining('.provider-capacity-fallback.json.'),
+      expect.stringContaining('"runtime":"claude-code"'),
+      { mode: 0o600 },
+    );
+    expect(fsMocks.renameSync).toHaveBeenCalledWith(expect.stringContaining('.tmp'), marker);
+    expect(mockPty.kill).toHaveBeenCalled();
+  });
+
+  it('does nothing for warnings or without an explicit fallback policy', async () => {
+    const ap = new AgentProcess('alice', mockEnv, { runtime: 'codex-app-server', model: 'gpt-primary' });
+    await ap.start();
+    capturedCapacityExhausted!('{"message":"94% used"}');
+    await Promise.resolve();
+    expect(fsMocks.renameSync).not.toHaveBeenCalled();
+    expect(mockPty.kill).not.toHaveBeenCalled();
+  });
+
+  it('returns to the configured primary only on a fresh authoritative recovery sentinel', async () => {
+    const marker = '/tmp/test-ctx/state/alice/.provider-capacity-fallback.json';
+    const sentinel = '/tmp/test-ctx/state/provider-capacity/codex-app-server.json';
+    const requested = '2026-08-08T00:00:00.000Z';
+    fsMocks.existsSync.mockImplementation((p: any) => String(p) === marker || String(p) === sentinel);
+    fsMocks.readFileSync.mockImplementation((p: any) => String(p) === marker
+      ? JSON.stringify({ runtime: 'claude-code', model: 'claude-fallback', requested_at: requested })
+      : JSON.stringify({ runtime: 'codex-app-server', status: 'available', probe: 'live_authenticated_request', observed_at: '2026-08-08T01:00:00.000Z', expires_at: '2999-01-01T00:00:00.000Z' }));
+    const ap = new AgentProcess('alice', mockEnv, {
+      runtime: 'codex-app-server', model: 'gpt-primary',
+      provider_capacity_fallback: { runtime: 'claude-code', model: 'claude-fallback' },
+    });
+    await ap.start();
+    expect(fsMocks.unlinkSync).toHaveBeenCalledWith(marker);
+    expect(ap.getActiveRuntime()).toBe('codex-app-server');
+    expect(ap.getStatus().model).toBe('gpt-primary');
+  });
+
+  it('restores durable fallback when an authoritatively recovered primary fails to start', async () => {
+    vi.useFakeTimers();
+    try {
+      const marker = '/tmp/test-ctx/state/alice/.provider-capacity-fallback.json';
+      fsMocks.existsSync.mockImplementation((p: any) => String(p) === marker);
+      fsMocks.readFileSync.mockImplementation((p: any) => String(p) === marker
+        ? JSON.stringify({ runtime: 'claude-code', model: 'claude-fallback', requested_at: '2026-08-08T00:00:00.000Z' })
+        : JSON.stringify({ runtime: 'codex-app-server', status: 'available', probe: 'live_authenticated_request', observed_at: '2026-08-08T01:00:00.000Z', expires_at: '2999-01-01T00:00:00.000Z' }));
+      // Sentinel reads do not use existsSync; marker does. The first selected
+      // primary spawn fails, then reconstructed selection reads rewritten fallback.
+      mockPty.spawn.mockRejectedValueOnce(new Error('primary still unavailable')).mockResolvedValue(undefined);
+      const ap = new AgentProcess('alice', mockEnv, {
+        runtime: 'codex-app-server', model: 'gpt-primary',
+        provider_capacity_fallback: { runtime: 'claude-code', model: 'claude-fallback' },
+      });
+      await ap.start();
+      expect(fsMocks.unlinkSync).toHaveBeenCalledWith(marker);
+      expect(fsMocks.renameSync).toHaveBeenCalledWith(expect.stringContaining('.provider-capacity-fallback.json.'), marker);
+      expect(ap.getStatus().status).toBe('crashed');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -214,6 +214,15 @@ export interface AgentConfig {
    */
   runtime?: 'claude-code' | 'hermes' | 'codex-app-server';
   /**
+   * Optional cross-provider capacity fallback. The configured `runtime` and
+   * `model` remain the permanent primary; this policy is consulted only after
+   * the active provider emits an authoritative usage-limit rejection.
+   */
+  provider_capacity_fallback?: {
+    runtime: 'claude-code' | 'codex-app-server';
+    model?: string;
+  };
+  /**
    * Whether this agent runs a Telegram poller. Defaults to true when absent
    * (preserves existing behaviour). Set to false on specialist agents that
    * should not own a Telegram bot — only the designated orchestrator agent
@@ -454,7 +463,9 @@ export interface CronExecutionLogEntry {
   /** Cron name (matches CronDefinition.name). */
   cron: string;
   /** Outcome of this attempt. */
-  status: 'fired' | 'retried' | 'failed';
+  status: 'fired' | 'scheduled' | 'injected' | 'consumed' | 'action_receipt' | 'user_receipt' | 'retried' | 'failed';
+  /** Stable outcome identity shared by every stage of one scheduled fire. */
+  outcome_id?: string;
   /** Attempt index (1-based). */
   attempt: number;
   /** Wall-clock duration of the fire attempt in milliseconds. */
@@ -654,6 +665,7 @@ export type IPCCommandType =
   | 'inject-agent'
   | 'list-all-crons'
   | 'list-cron-executions'
+  | 'cron-outcome-receipt'
   | 'add-cron'
   | 'update-cron'
   | 'remove-cron'
@@ -699,7 +711,7 @@ export interface CronSummaryRow {
    * Outcome of the most recent execution log entry.
    * Null when the cron has never fired.
    */
-  lastStatus: 'fired' | 'retried' | 'failed' | null;
+  lastStatus: CronExecutionLogEntry['status'] | null;
   /**
    * ISO 8601 timestamp of the next scheduled fire.
    * Computed from the cron's schedule + last_fired_at (or now).

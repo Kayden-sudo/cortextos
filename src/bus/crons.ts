@@ -285,7 +285,7 @@ export function getCronByName(
 /**
  * Status filter for execution log queries.
  * - 'all'     — no status filtering (default)
- * - 'success' — only 'fired' entries
+ * - 'success' — terminal user receipts (plus legacy 'fired' entries)
  * - 'failure' — only 'failed' entries
  */
 export type ExecutionLogStatusFilter = 'all' | 'success' | 'failure';
@@ -378,7 +378,7 @@ export function getExecutionLogPage(
 
   // Apply status filter
   if (statusFilter === 'success') {
-    filtered = filtered.filter(e => e.status === 'fired');
+    filtered = filtered.filter(e => e.status === 'user_receipt' || e.status === 'fired');
   } else if (statusFilter === 'failure') {
     filtered = filtered.filter(e => e.status === 'failed');
   }

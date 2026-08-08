@@ -42,6 +42,7 @@ const notifyMock = vi.fn();
 const closeMock = vi.fn();
 const respondErrorMock = vi.fn();
 const logEventMock = vi.fn();
+const advanceCronOutcomeMock = vi.fn();
 let messageHandler: ((message: unknown) => void) | null = null;
 
 vi.mock('../../../src/utils/ws-unix-client.js', () => ({
@@ -62,6 +63,10 @@ vi.mock('../../../src/utils/ws-unix-client.js', () => ({
 
 vi.mock('../../../src/bus/event.js', () => ({
   logEvent: logEventMock,
+}));
+
+vi.mock('../../../src/daemon/cron-outcome.js', () => ({
+  advanceCronOutcome: advanceCronOutcomeMock,
 }));
 
 const { CodexAppServerPTY } = await import('../../../src/pty/codex-app-server-pty.js');
@@ -87,6 +92,7 @@ beforeEach(() => {
   closeMock.mockReset();
   respondErrorMock.mockReset();
   logEventMock.mockReset();
+  advanceCronOutcomeMock.mockReset();
   atomicWriteSyncMock.mockReset();
   messageHandler = null;
 });
@@ -492,6 +498,31 @@ Reply using: cortextos bus send-telegram 7940429114 '<your reply>'
     });
 
     internals.handleRpcMessage({ method: 'turn/completed', params: {} });
+  });
+});
+
+describe('CodexAppServerPTY authoritative capacity signal', () => {
+  it('signals once for an explicit usage-limit error and ignores percentage warnings', async () => {
+    const pty = new CodexAppServerPTY(mockEnv, {});
+    const handler = vi.fn();
+    pty.onCapacityExhausted(handler);
+    (pty as any).handleRpcMessage({ method: 'warning', params: { message: '94% used' } });
+    (pty as any).handleRpcMessage({ method: 'error', params: { code: 'usage_limit_reached', message: 'Usage limit reached' } });
+    (pty as any).handleRpcMessage({ method: 'error', params: { code: 'usage_limit_reached' } });
+    await Promise.resolve();
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(handler.mock.calls[0][0]).toContain('usage_limit_reached');
+  });
+});
+
+describe('CodexAppServerPTY cron consumption receipt', () => {
+  it('binds turn/completed to the active injected cron outcome', () => {
+    const pty = new CodexAppServerPTY(mockEnv, {});
+    (pty as any)._activeCronOutcomeId = '11111111-1111-4111-8111-111111111111';
+    (pty as any).handleRpcMessage({ method: 'turn/completed', params: { turn: { id: 'turn-77' } } });
+    expect(advanceCronOutcomeMock).toHaveBeenCalledWith(
+      '/tmp/ctx', 'codex-app-agent', '11111111-1111-4111-8111-111111111111', 'consumed', 'turn-77',
+    );
   });
 });
 

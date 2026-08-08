@@ -9,6 +9,7 @@ import { ensureDir, atomicWriteSync } from '../utils/atomic.js';
 import { resolvePaths } from '../utils/paths.js';
 import { logEvent } from '../bus/event.js';
 import { WsUnixJsonRpcClient, type JsonRpcResponse } from '../utils/ws-unix-client.js';
+import { advanceCronOutcome } from '../daemon/cron-outcome.js';
 
 interface IPty {
   pid: number;
@@ -124,6 +125,9 @@ export class CodexAppServerPTY {
   private _telegramApi: TelegramAPI | null = null;
   private _chatId: string | null = null;
   private _typingLastSent = 0;
+  private _onCapacityExhausted: ((evidence: string) => void) | null = null;
+  private _capacityExhaustionReported = false;
+  private _activeCronOutcomeId: string | null = null;
 
   constructor(env: CtxEnv, config: AgentConfig, logPath?: string) {
     this._env = env;
@@ -223,6 +227,23 @@ export class CodexAppServerPTY {
 
   onExit(handler: (exitCode: number, signal?: number) => void): void {
     this._onExitHandler = handler;
+  }
+
+  /** Daemon-owned control signal; never inferred from percentage telemetry. */
+  onCapacityExhausted(handler: (evidence: string) => void): void {
+    this._onCapacityExhausted = handler;
+  }
+
+  private detectAuthoritativeCapacityRejection(params: Record<string, unknown>): string | null {
+    const evidence = JSON.stringify(params);
+    const text = evidence.toLowerCase();
+    if (text.includes('usage_limit_reached')
+      || text.includes('usage limit reached')
+      || text.includes('insufficient_quota')
+      || text.includes('quota exceeded')
+      || text.includes("you've hit your limit")
+      || text.includes('you have hit your limit')) return evidence;
+    return null;
   }
 
   getOutputBuffer(): OutputBuffer {
@@ -579,9 +600,15 @@ export class CodexAppServerPTY {
 
   private async startTurn(input: unknown[]): Promise<void> {
     if (!this._threadId) throw new Error('No Codex app-server thread is active');
+    const outcomeMatch = JSON.stringify(input).match(/\[CRON OUTCOME ([a-f0-9-]{36})\]/i);
+    this._activeCronOutcomeId = outcomeMatch?.[1] ?? null;
     const completion = this.createTurnCompletion();
-    await this.request('turn/start', { threadId: this._threadId, input, ...TURN_PERMISSION_OVERRIDES });
-    await completion;
+    try {
+      await this.request('turn/start', { threadId: this._threadId, input, ...TURN_PERMISSION_OVERRIDES });
+      await completion;
+    } finally {
+      this._activeCronOutcomeId = null;
+    }
   }
 
   /**
@@ -692,6 +719,17 @@ export class CodexAppServerPTY {
         }
         this.writeIdleFlag();
         this._outputBuffer.push('[codex-app-server] turn completed\n');
+        if (this._activeCronOutcomeId) {
+          const turn = isRecord(params.turn) ? params.turn : params;
+          const turnId = typeof turn.id === 'string' ? turn.id
+            : typeof params.turnId === 'string' ? params.turnId
+              : JSON.stringify(params);
+          try {
+            advanceCronOutcome(this._env.ctxRoot, this._env.agentName, this._activeCronOutcomeId, 'consumed', turnId);
+          } catch (err) {
+            this._outputBuffer.push(`[cron-outcome] consumed receipt failed: ${err}\n`);
+          }
+        }
         this.resolveTurnCompletion();
         break;
       case 'item/agentMessage/delta':
@@ -720,6 +758,13 @@ export class CodexAppServerPTY {
         break;
       case 'error':
         this._outputBuffer.push(`[codex-app-server] error: ${JSON.stringify(params)}\n`);
+        {
+          const capacityEvidence = this.detectAuthoritativeCapacityRejection(params);
+          if (capacityEvidence && !this._capacityExhaustionReported) {
+            this._capacityExhaustionReported = true;
+            queueMicrotask(() => this._onCapacityExhausted?.(capacityEvidence));
+          }
+        }
         this.rejectTurnCompletion(new Error(JSON.stringify(params)));
         break;
       case 'thread/tokenUsage/updated':
