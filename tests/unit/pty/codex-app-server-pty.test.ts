@@ -882,6 +882,42 @@ describe('CodexAppServerPTY thread lifecycle', () => {
     await vi.waitFor(() => expect(pty.isIdle()).toBe(true));
   });
 
+  it('prioritizes Telegram turns ahead of ordinary queued backlog without interrupting the active turn', async () => {
+    requestMock.mockResolvedValue({ result: {} });
+    const pty = new CodexAppServerPTY(mockEnv, {});
+    const internals = pty as unknown as {
+      _alive: boolean;
+      _threadId: string;
+      queueTurn(input: unknown[], priority?: boolean): void;
+      handleRpcMessage(message: unknown): void;
+    };
+    internals._alive = true;
+    internals._threadId = 'priority-thread';
+    (pty as unknown as { _rpc: { request: typeof requestMock } })._rpc = { request: requestMock };
+
+    internals.queueTurn([{ type: 'text', text: 'active', text_elements: [] }]);
+    await vi.waitFor(() => expect(requestMock).toHaveBeenCalledTimes(1));
+
+    internals.queueTurn([{ type: 'text', text: 'ordinary-backlog', text_elements: [] }]);
+    internals.queueTurn([{ type: 'text', text: 'telegram-first', text_elements: [] }], true);
+    internals.queueTurn([{ type: 'text', text: 'telegram-second', text_elements: [] }], true);
+
+    internals.handleRpcMessage({ method: 'turn/completed', params: {} });
+    await vi.waitFor(() => expect(requestMock).toHaveBeenCalledTimes(2));
+    expect((requestMock.mock.calls[1][1] as { input: Array<{ text: string }> }).input[0].text).toBe('telegram-first');
+
+    internals.handleRpcMessage({ method: 'turn/completed', params: {} });
+    await vi.waitFor(() => expect(requestMock).toHaveBeenCalledTimes(3));
+    expect((requestMock.mock.calls[2][1] as { input: Array<{ text: string }> }).input[0].text).toBe('telegram-second');
+
+    internals.handleRpcMessage({ method: 'turn/completed', params: {} });
+    await vi.waitFor(() => expect(requestMock).toHaveBeenCalledTimes(4));
+    expect((requestMock.mock.calls[3][1] as { input: Array<{ text: string }> }).input[0].text).toBe('ordinary-backlog');
+
+    internals.handleRpcMessage({ method: 'turn/completed', params: {} });
+    await vi.waitFor(() => expect(pty.isIdle()).toBe(true));
+  });
+
   it('starts a new thread in fresh mode', async () => {
     requestMock.mockResolvedValue({ result: { thread: { id: 'fresh-thread' } } });
     const pty = new CodexAppServerPTY(mockEnv, {});

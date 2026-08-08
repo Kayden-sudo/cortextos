@@ -98,6 +98,11 @@ export class CodexAppServerPTY {
   private _alive = false;
   private _executing = false;
   private _writeBuffer = '';
+  // Human Telegram turns must not starve behind cron / agent-to-agent backlog.
+  // Keep a separate FIFO so user messages jump the ordinary queue while
+  // retaining arrival order among themselves. The active turn is never killed;
+  // priority applies at the next safe turn boundary.
+  private _priorityTurnQueue: unknown[][] = [];
   private _turnQueue: unknown[][] = [];
   private _turnCompletion: {
     resolve: () => void;
@@ -145,7 +150,11 @@ export class CodexAppServerPTY {
 
   /** True only after turn/completed and after the local turn queue is fully drained. */
   isIdle(): boolean {
-    return this._alive && !this._executing && this._turnQueue.length === 0 && this._turnCompletion === null;
+    return this._alive
+      && !this._executing
+      && this._priorityTurnQueue.length === 0
+      && this._turnQueue.length === 0
+      && this._turnCompletion === null;
   }
 
   async spawn(mode: 'fresh' | 'continue', prompt: string): Promise<void> {
@@ -195,6 +204,7 @@ export class CodexAppServerPTY {
 
   kill(): void {
     this._alive = false;
+    this._priorityTurnQueue = [];
     this._turnQueue = [];
     this.rejectTurnCompletion(new Error('Codex app-server stopped'));
     if (this._rpc) {
@@ -272,7 +282,7 @@ export class CodexAppServerPTY {
       return;
     }
     if (input.startsWith('$')) {
-      await this.handleSkillInput(input);
+      await this.handleSkillInput(input, extracted !== null);
       return;
     }
     const slashMatch = input.match(SLASH_REWRITE_RE);
@@ -280,13 +290,13 @@ export class CodexAppServerPTY {
       const [, name, trailing] = slashMatch;
       const trimmed = trailing?.trim();
       const rewritten = trimmed ? `$${name} ${trimmed}` : `$${name}`;
-      await this.handleSkillInput(rewritten);
+      await this.handleSkillInput(rewritten, extracted !== null);
       return;
     }
     const turnText = extracted?.replyDirective
       ? `${input}\n\n${extracted.replyDirective}`
       : input;
-    this.queueTurn([{ type: 'text', text: turnText, text_elements: [] }]);
+    this.queueTurn([{ type: 'text', text: turnText, text_elements: [] }], extracted !== null);
   }
 
   private extractTelegramPayload(
@@ -577,8 +587,8 @@ export class CodexAppServerPTY {
     return response.result?.data?.[0]?.id || null;
   }
 
-  private queueTurn(input: unknown[]): void {
-    this._turnQueue.push(input);
+  private queueTurn(input: unknown[], priority = false): void {
+    (priority ? this._priorityTurnQueue : this._turnQueue).push(input);
     if (!this._executing) {
       this.drainQueue().catch((err) => {
         this._outputBuffer.push(`[codex-app-server] turn queue failed: ${err}\n`);
@@ -587,8 +597,8 @@ export class CodexAppServerPTY {
   }
 
   private async drainQueue(): Promise<void> {
-    while (this._alive && this._turnQueue.length > 0) {
-      const input = this._turnQueue.shift()!;
+    while (this._alive && (this._priorityTurnQueue.length > 0 || this._turnQueue.length > 0)) {
+      const input = this._priorityTurnQueue.shift() ?? this._turnQueue.shift()!;
       this._executing = true;
       try {
         await this.startTurn(input);
@@ -647,7 +657,7 @@ export class CodexAppServerPTY {
     this.replyLocal('[goal] cleared');
   }
 
-  private async handleSkillInput(content: string): Promise<void> {
+  private async handleSkillInput(content: string, priority = false): Promise<void> {
     const match = content.match(/^\$([A-Za-z0-9:_-]+)(?:\s+([\s\S]*))?$/);
     if (!match) {
       this.replyLocal('[skill] expected $skill_name [text]');
@@ -676,7 +686,7 @@ export class CodexAppServerPTY {
     if (trailingText?.trim()) {
       input.push({ type: 'text', text: trailingText.trim(), text_elements: [] });
     }
-    this.queueTurn(input);
+    this.queueTurn(input, priority);
   }
 
   private handleRpcMessage(message: unknown): void {
