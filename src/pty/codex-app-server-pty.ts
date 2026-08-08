@@ -98,6 +98,10 @@ export class CodexAppServerPTY {
   private _alive = false;
   private _executing = false;
   private _writeBuffer = '';
+  // Input preprocessing can be async (notably Telegram $skill / slash lookup).
+  // Serialize human Telegram ingress before queue placement so two messages can
+  // never reverse when a later skills/list RPC happens to resolve first.
+  private _telegramInputChain: Promise<void> = Promise.resolve();
   // Human Telegram turns must not starve behind cron / agent-to-agent backlog.
   // Keep a separate FIFO so user messages jump the ordinary queue while
   // retaining arrival order among themselves. The active turn is never killed;
@@ -193,9 +197,16 @@ export class CodexAppServerPTY {
         .trim();
       this._writeBuffer = '';
       if (content) {
-        this.handleInput(content).catch((err) => {
+        const handleFailure = (err: unknown) => {
           this._outputBuffer.push(`[codex-app-server] input failed: ${err}\n`);
-        });
+        };
+        if (content.startsWith('=== TELEGRAM')) {
+          this._telegramInputChain = this._telegramInputChain
+            .then(() => this.handleInput(content))
+            .catch(handleFailure);
+        } else {
+          void this.handleInput(content).catch(handleFailure);
+        }
       }
     } else {
       this._writeBuffer += data;

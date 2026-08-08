@@ -158,7 +158,7 @@ old fenced text
 Reply using: cortextos bus send-telegram 7940429114 '<your reply>'
 `);
     pty.write('\r');
-    await Promise.resolve();
+    await vi.waitFor(() => expect(pty.getOutputBuffer().getRecent()).toContain('[goal] none set'));
     expect(requestMock).toHaveBeenCalledWith('thread/goal/get', { threadId: 'thread-1' });
     expect(requestMock).not.toHaveBeenCalledWith('turn/start', expect.anything());
     expect(pty.getOutputBuffer().getRecent()).toContain('[goal] none set');
@@ -175,14 +175,14 @@ Reply using: cortextos bus send-telegram 7940429114 '<your reply>'
 Reply using: cortextos bus send-telegram 7940429114 '<your reply>'
 `);
     pty.write('\r');
-    await Promise.resolve();
+    await vi.waitFor(() => expect(requestMock).toHaveBeenCalledTimes(1));
 
     pty.write(`=== TELEGRAM from [USER: James] (chat_id:7940429114) ===
 /goal clear
 Reply using: cortextos bus send-telegram 7940429114 '<your reply>'
 `);
     pty.write('\r');
-    await Promise.resolve();
+    await vi.waitFor(() => expect(requestMock).toHaveBeenCalledTimes(2));
 
     expect(requestMock).toHaveBeenNthCalledWith(1, 'thread/goal/set', {
       threadId: 'thread-1',
@@ -916,6 +916,63 @@ describe('CodexAppServerPTY thread lifecycle', () => {
 
     internals.handleRpcMessage({ method: 'turn/completed', params: {} });
     await vi.waitFor(() => expect(pty.isIdle()).toBe(true));
+  });
+
+  it('serializes real Telegram skill ingress so async preprocessing cannot reverse user order', async () => {
+    let resolveFirstSkills!: (value: unknown) => void;
+    const firstSkills = new Promise((resolve) => { resolveFirstSkills = resolve; });
+    let skillsListCount = 0;
+    requestMock.mockImplementation((method: string) => {
+      if (method !== 'skills/list') return Promise.resolve({ result: {} });
+      skillsListCount += 1;
+      if (skillsListCount === 1) return firstSkills;
+      return Promise.resolve({
+        result: { data: [{ cwd: '/tmp', skills: [{ name: 'second', path: '/second.md', enabled: true }] }] },
+      });
+    });
+    const pty = new CodexAppServerPTY(mockEnv, {});
+    const internals = pty as unknown as {
+      _alive: boolean;
+      _threadId: string;
+      handleRpcMessage(message: unknown): void;
+    };
+    internals._alive = true;
+    internals._threadId = 'telegram-ingress-thread';
+    (pty as unknown as { _rpc: { request: typeof requestMock } })._rpc = { request: requestMock };
+
+    pty.write(`=== TELEGRAM from Liam (chat_id:7902084931) ===
+$first
+Reply using: cortextos bus send-telegram 7902084931 '<your reply>'
+`);
+    pty.write('\r');
+    pty.write(`=== TELEGRAM from Liam (chat_id:7902084931) ===
+$second
+Reply using: cortextos bus send-telegram 7902084931 '<your reply>'
+`);
+    pty.write('\r');
+
+    await vi.waitFor(() => expect(requestMock).toHaveBeenCalledTimes(1));
+    // The second skills/list must not even start while first-message
+    // preprocessing is unresolved; therefore it cannot resolve first.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(requestMock).toHaveBeenCalledTimes(1);
+
+    resolveFirstSkills({
+      result: { data: [{ cwd: '/tmp', skills: [{ name: 'first', path: '/first.md', enabled: true }] }] },
+    });
+    await vi.waitFor(() => expect(requestMock).toHaveBeenCalledTimes(3));
+    expect(requestMock).toHaveBeenNthCalledWith(2, 'turn/start', expect.objectContaining({
+      input: [{ type: 'skill', name: 'first', path: '/first.md' }],
+    }));
+
+    await vi.waitFor(() => expect(
+      (pty as unknown as { _priorityTurnQueue: unknown[][] })._priorityTurnQueue,
+    ).toHaveLength(1));
+    internals.handleRpcMessage({ method: 'turn/completed', params: {} });
+    await vi.waitFor(() => expect(requestMock).toHaveBeenCalledTimes(4));
+    expect(requestMock).toHaveBeenNthCalledWith(4, 'turn/start', expect.objectContaining({
+      input: [{ type: 'skill', name: 'second', path: '/second.md' }],
+    }));
   });
 
   it('starts a new thread in fresh mode', async () => {
