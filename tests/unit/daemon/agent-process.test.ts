@@ -798,11 +798,41 @@ describe('AgentProcess - cross-provider capacity fallback', () => {
         provider_capacity_fallback: { runtime: 'claude-code', model: 'claude-fallback' },
       });
       await ap.start();
-      expect(fsMocks.unlinkSync).toHaveBeenCalledWith(marker);
+      expect(fsMocks.unlinkSync).not.toHaveBeenCalledWith(marker);
       expect(fsMocks.renameSync).toHaveBeenCalledWith(expect.stringContaining('.provider-capacity-fallback.json.'), marker);
       expect(ap.getStatus().status).toBe('crashed');
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('reconstructs onto fallback when the daemon dies after recovery is armed but before primary start commits', async () => {
+    const marker = '/tmp/test-ctx/state/alice/.provider-capacity-fallback.json';
+    fsMocks.existsSync.mockImplementation((p: any) => String(p) === marker);
+    fsMocks.readFileSync.mockImplementation((p: any) => String(p) === marker
+      ? JSON.stringify({
+          runtime: 'claude-code',
+          model: 'claude-fallback',
+          requested_at: '2026-08-08T00:00:00.000Z',
+          recovery_in_progress: true,
+        })
+      : JSON.stringify({
+          runtime: 'codex-app-server',
+          status: 'available',
+          probe: 'live_authenticated_request',
+          observed_at: '2026-08-08T01:00:00.000Z',
+          expires_at: '2999-01-01T00:00:00.000Z',
+        }));
+
+    const reconstructed = new AgentProcess('alice', mockEnv, {
+      runtime: 'codex-app-server', model: 'gpt-primary',
+      provider_capacity_fallback: { runtime: 'claude-code', model: 'claude-fallback' },
+    });
+    await reconstructed.start();
+
+    expect(reconstructed.getActiveRuntime()).toBe('claude-code');
+    expect(reconstructed.getStatus().model).toBe('claude-fallback');
+    expect(fsMocks.unlinkSync).not.toHaveBeenCalledWith(marker);
+    expect(fsMocks.renameSync).toHaveBeenCalledWith(expect.stringContaining('.provider-capacity-fallback.json.'), marker);
   });
 });

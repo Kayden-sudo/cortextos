@@ -225,7 +225,17 @@ export class AgentProcess {
         return;
       }
       this.status = 'running';
-      this.capacityRecoveryRollback = null;
+      if (this.capacityRecoveryRollback) {
+        // The durable marker is deliberately retained as recovery_in_progress
+        // until the recovered primary has actually spawned. A daemon crash in
+        // the selection-to-spawn window therefore reconstructs onto fallback.
+        try {
+          unlinkSync(this.capacityFallbackMarkerPath());
+        } catch (err) {
+          this.log(`CAPACITY_RECOVERY marker commit clear failed; durable rollback remains armed: ${err}`);
+        }
+        this.capacityRecoveryRollback = null;
+      }
       this.sessionStart = new Date();
       this.log(`Running (pid: ${this.pty.getPid()})`);
 
@@ -539,13 +549,32 @@ export class AgentProcess {
     const primaryRuntime = this.config.runtime || 'claude-code';
     const durableCapacityFallback = this.readCapacityFallbackIntent();
     if (durableCapacityFallback) {
+      if (durableCapacityFallback.recovery_in_progress) {
+        // A prior process died after choosing the recovered primary but before
+        // its spawn committed. Re-arm fallback durably with a fresh request
+        // boundary so the stale recovery sentinel cannot immediately retry it.
+        try {
+          this.persistCapacityFallbackIntent(
+            durableCapacityFallback.runtime,
+            durableCapacityFallback.model,
+            'reconstructed incomplete primary recovery',
+          );
+        } catch (err) {
+          this.log(`CAPACITY_RECOVERY reconstruction marker re-arm failed; remaining on fallback: ${err}`);
+        }
+        return {
+          runtime: durableCapacityFallback.runtime,
+          config: { ...this.config, runtime: durableCapacityFallback.runtime, model: durableCapacityFallback.model },
+          isCapFallback: true,
+        };
+      }
       if (this.hasAuthoritativePrimaryRecovery(primaryRuntime, durableCapacityFallback.requested_at)) {
         try {
-          unlinkSync(this.capacityFallbackMarkerPath());
+          this.persistCapacityRecoveryInProgress(durableCapacityFallback);
           this.capacityRecoveryRollback = durableCapacityFallback;
           return { runtime: primaryRuntime, config: this.config, isCapFallback: false };
         } catch (err) {
-          this.log(`CAPACITY_RECOVERY marker clear failed; remaining on fallback: ${err}`);
+          this.log(`CAPACITY_RECOVERY marker arm failed; remaining on fallback: ${err}`);
         }
       }
       return {
@@ -584,7 +613,7 @@ export class AgentProcess {
     return join(this.env.ctxRoot, 'state', this.name, '.provider-capacity-fallback.json');
   }
 
-  private readCapacityFallbackIntent(): { runtime: 'claude-code' | 'codex-app-server'; model?: string; requested_at?: string } | null {
+  private readCapacityFallbackIntent(): { runtime: 'claude-code' | 'codex-app-server'; model?: string; requested_at?: string; recovery_in_progress?: boolean } | null {
     try {
       const parsed = JSON.parse(readFileSync(this.capacityFallbackMarkerPath(), 'utf8')) as Record<string, unknown>;
       const runtime = parsed.runtime;
@@ -593,6 +622,7 @@ export class AgentProcess {
         runtime,
         model: typeof parsed.model === 'string' ? parsed.model : undefined,
         requested_at: typeof parsed.requested_at === 'string' ? parsed.requested_at : undefined,
+        recovery_in_progress: parsed.recovery_in_progress === true,
       };
     } catch { return null; }
   }
@@ -616,6 +646,16 @@ export class AgentProcess {
     const tmp = `${marker}.${process.pid}.tmp`;
     ensureDir(join(this.env.ctxRoot, 'state', this.name));
     writeFileSync(tmp, `${JSON.stringify({ runtime, model, from_runtime: this.activeRuntime, evidence_sha256: createHash('sha256').update(evidence).digest('hex'), requested_at: new Date().toISOString() })}\n`, { mode: 0o600 });
+    renameSync(tmp, marker);
+  }
+
+  private persistCapacityRecoveryInProgress(
+    fallback: { runtime: 'claude-code' | 'codex-app-server'; model?: string; requested_at?: string },
+  ): void {
+    const marker = this.capacityFallbackMarkerPath();
+    const tmp = `${marker}.${process.pid}.tmp`;
+    ensureDir(join(this.env.ctxRoot, 'state', this.name));
+    writeFileSync(tmp, `${JSON.stringify({ ...fallback, recovery_in_progress: true })}\n`, { mode: 0o600 });
     renameSync(tmp, marker);
   }
 
