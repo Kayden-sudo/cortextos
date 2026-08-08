@@ -16,6 +16,9 @@ import { ProviderTransitionCheckpoint, type CheckpointInput, type MaterialSnapsh
 
 type LogFn = (msg: string) => void;
 
+const CAPACITY_RECOVERY_PROBE_MAX_AGE_MS = 5 * 60 * 1000;
+const CAPACITY_RECOVERY_PROBE_MAX_TTL_MS = 10 * 60 * 1000;
+
 /**
  * Manages a single agent's lifecycle.
  * Replaces agent-wrapper.sh for one agent.
@@ -636,8 +639,14 @@ export class AgentProcess {
       if (sentinel.runtime !== primaryRuntime || sentinel.status !== 'available' || sentinel.probe !== 'live_authenticated_request') return false;
       const observed = Date.parse(String(sentinel.observed_at ?? ''));
       const expires = Date.parse(String(sentinel.expires_at ?? ''));
+      const now = Date.now();
       return Number.isFinite(observed) && Number.isFinite(expires)
-        && observed > Date.parse(fallbackRequestedAt) && expires > Date.now();
+        && observed > Date.parse(fallbackRequestedAt)
+        && observed <= now
+        && now - observed <= CAPACITY_RECOVERY_PROBE_MAX_AGE_MS
+        && expires > now
+        && expires >= observed
+        && expires - observed <= CAPACITY_RECOVERY_PROBE_MAX_TTL_MS;
     } catch { return false; }
   }
 

@@ -767,11 +767,12 @@ describe('AgentProcess - cross-provider capacity fallback', () => {
   it('returns to the configured primary only on a fresh authoritative recovery sentinel', async () => {
     const marker = '/tmp/test-ctx/state/alice/.provider-capacity-fallback.json';
     const sentinel = '/tmp/test-ctx/state/provider-capacity/codex-app-server.json';
-    const requested = '2026-08-08T00:00:00.000Z';
+    const now = Date.now();
+    const requested = new Date(now - 60_000).toISOString();
     fsMocks.existsSync.mockImplementation((p: any) => String(p) === marker || String(p) === sentinel);
     fsMocks.readFileSync.mockImplementation((p: any) => String(p) === marker
       ? JSON.stringify({ runtime: 'claude-code', model: 'claude-fallback', requested_at: requested })
-      : JSON.stringify({ runtime: 'codex-app-server', status: 'available', probe: 'live_authenticated_request', observed_at: '2026-08-08T01:00:00.000Z', expires_at: '2999-01-01T00:00:00.000Z' }));
+      : JSON.stringify({ runtime: 'codex-app-server', status: 'available', probe: 'live_authenticated_request', observed_at: new Date(now).toISOString(), expires_at: new Date(now + 60_000).toISOString() }));
     const ap = new AgentProcess('alice', mockEnv, {
       runtime: 'codex-app-server', model: 'gpt-primary',
       provider_capacity_fallback: { runtime: 'claude-code', model: 'claude-fallback' },
@@ -786,10 +787,11 @@ describe('AgentProcess - cross-provider capacity fallback', () => {
     vi.useFakeTimers();
     try {
       const marker = '/tmp/test-ctx/state/alice/.provider-capacity-fallback.json';
+      const now = Date.now();
       fsMocks.existsSync.mockImplementation((p: any) => String(p) === marker);
       fsMocks.readFileSync.mockImplementation((p: any) => String(p) === marker
-        ? JSON.stringify({ runtime: 'claude-code', model: 'claude-fallback', requested_at: '2026-08-08T00:00:00.000Z' })
-        : JSON.stringify({ runtime: 'codex-app-server', status: 'available', probe: 'live_authenticated_request', observed_at: '2026-08-08T01:00:00.000Z', expires_at: '2999-01-01T00:00:00.000Z' }));
+        ? JSON.stringify({ runtime: 'claude-code', model: 'claude-fallback', requested_at: new Date(now - 60_000).toISOString() })
+        : JSON.stringify({ runtime: 'codex-app-server', status: 'available', probe: 'live_authenticated_request', observed_at: new Date(now).toISOString(), expires_at: new Date(now + 60_000).toISOString() }));
       // Sentinel reads do not use existsSync; marker does. The first selected
       // primary spawn fails, then reconstructed selection reads rewritten fallback.
       mockPty.spawn.mockRejectedValueOnce(new Error('primary still unavailable')).mockResolvedValue(undefined);
@@ -834,5 +836,63 @@ describe('AgentProcess - cross-provider capacity fallback', () => {
     expect(reconstructed.getStatus().model).toBe('claude-fallback');
     expect(fsMocks.unlinkSync).not.toHaveBeenCalledWith(marker);
     expect(fsMocks.renameSync).toHaveBeenCalledWith(expect.stringContaining('.provider-capacity-fallback.json.'), marker);
+  });
+
+  it.each([
+    {
+      label: 'an observation exactly at now',
+      observedOffsetMs: 0,
+      expiresOffsetFromObservedMs: 60_000,
+      recovers: true,
+    },
+    {
+      label: 'a future observation',
+      observedOffsetMs: 1,
+      expiresOffsetFromObservedMs: 60_000,
+      recovers: false,
+    },
+    {
+      label: 'an observation exactly at maximum age',
+      observedOffsetMs: -(5 * 60 * 1000),
+      expiresOffsetFromObservedMs: 6 * 60 * 1000,
+      recovers: true,
+    },
+    {
+      label: 'an oversized advertised expiry window',
+      observedOffsetMs: 0,
+      expiresOffsetFromObservedMs: (10 * 60 * 1000) + 1,
+      recovers: false,
+    },
+  ])('bounds authoritative recovery sentinel freshness for $label', async ({ observedOffsetMs, expiresOffsetFromObservedMs, recovers }) => {
+    const marker = '/tmp/test-ctx/state/alice/.provider-capacity-fallback.json';
+    const now = Date.now();
+    const observed = now + observedOffsetMs;
+    fsMocks.existsSync.mockImplementation((p: any) => String(p) === marker);
+    fsMocks.readFileSync.mockImplementation((p: any) => String(p) === marker
+      ? JSON.stringify({
+          runtime: 'claude-code',
+          model: 'claude-fallback',
+          requested_at: new Date(now - (6 * 60 * 1000)).toISOString(),
+        })
+      : JSON.stringify({
+          runtime: 'codex-app-server',
+          status: 'available',
+          probe: 'live_authenticated_request',
+          observed_at: new Date(observed).toISOString(),
+          expires_at: new Date(observed + expiresOffsetFromObservedMs).toISOString(),
+        }));
+
+    const ap = new AgentProcess('alice', mockEnv, {
+      runtime: 'codex-app-server', model: 'gpt-primary',
+      provider_capacity_fallback: { runtime: 'claude-code', model: 'claude-fallback' },
+    });
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      await ap.start();
+      expect(ap.getActiveRuntime()).toBe(recovers ? 'codex-app-server' : 'claude-code');
+      expect(ap.getStatus().model).toBe(recovers ? 'gpt-primary' : 'claude-fallback');
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 });
