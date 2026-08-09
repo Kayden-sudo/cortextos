@@ -37,8 +37,8 @@ export class DurableChangeNotificationReceiver {
     assert(fingerprint(trust.gatewayPublicKey)!==fingerprint(trust.reviewPublicKey),'authority keys must differ');
     this.lockDir=dirname(statePath); ensureDir(this.lockDir);
   }
-  receive(event:SignedChangeNotification):ReceiverReceipt{
-    const {digest,text,deliveryId}=this.validate(event);
+  receive(event:SignedChangeNotification,validationTime?:number):ReceiverReceipt{
+    const {digest,text,deliveryId}=this.validate(event,validationTime);
     return withFileLockSync(this.lockDir,()=>{
       let state=this.read(); const prior=state.events[event.eventId];
       if(prior){assert(prior.digest===digest,'event replay with changed payload denied'); if(prior.state==='delivered')return this.receipt(event.eventId,prior);}
@@ -60,12 +60,12 @@ export class DurableChangeNotificationReceiver {
   health():ReceiverHealth{return withFileLockSync(this.lockDir,()=>{const s=this.read(),v=Object.values(s.events);return{ok:true,revision:s.revision,pending:v.filter(x=>x.state==='pending').length,delivered:v.filter(x=>x.state==='delivered').length,statePath:this.statePath};});}
   receiptFor(eventId:string):ReceiverReceipt|undefined{return withFileLockSync(this.lockDir,()=>{const e=this.read().events[eventId];return e?this.receipt(eventId,e):undefined;});}
   private retryOne(eventId:string):ReceiverReceipt{return withFileLockSync(this.lockDir,()=>{const state=this.read(),e=state.events[eventId];assert(e?.state==='pending','pending event missing');const accepted=this.sink.accept(e.deliveryId,e.text);e.state='delivered';e.receiptId=accepted.receiptId;e.updatedAt=this.now();this.write(state);return this.receipt(eventId,e);});}
-  private validate(event:SignedChangeNotification):{digest:string;text:string;deliveryId:string}{
+  private validate(event:SignedChangeNotification,validationTime?:number):{digest:string;text:string;deliveryId:string}{
     assert(event?.schema==='nika.signed-change-notification.v11','V11 schema invalid');
     assert(ID.test(event.eventId),'event ID invalid'); assert(['register','create','push','pull_request','merge'].includes(event.kind),'event kind invalid');
     assert(REPO.test(event.repository)&&ID.test(event.actor),'public identity invalid'); assert(SHA.test(event.baseSha)&&SHA.test(event.headSha)&&SHA256.test(event.diffSha256),'Git identity invalid');
     assert(event.changedPaths.length>0&&event.changedPaths.every(p=>PATH.test(p)),'changed paths invalid'); assert(!FORBIDDEN.test(JSON.stringify(event)),'secret, PII, or cortextOS material denied');
-    assert(event.createdAt<=this.now()&&event.expiresAt>this.now()&&event.expiresAt-event.createdAt<=300000,'event stale or expiry invalid');
+    const checkedAt=validationTime??this.now();assert(Number.isSafeInteger(checkedAt)&&event.createdAt<=checkedAt&&event.expiresAt>checkedAt&&event.expiresAt-event.createdAt<=300000,'event stale or expiry invalid');
     assert(event.gatewayKeyId===this.trust.gatewayKeyId&&event.reviewKeyId===this.trust.reviewKeyId,'authority key substitution denied');
     const payload=Buffer.from(notificationPayload(event));
     assert(verify(null,payload,this.trust.gatewayPublicKey,Buffer.from(event.gatewaySignature,'base64url')),'gateway authentication failed');

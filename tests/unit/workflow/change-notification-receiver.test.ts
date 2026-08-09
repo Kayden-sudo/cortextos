@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { createHash, createHmac, generateKeyPairSync, sign } from "node:crypto";
 import {
   appendFileSync,
   existsSync,
@@ -185,6 +185,15 @@ describe("daemon-owned durable change notification receiver", () => {
     expect(svc.receipt(e.eventId)?.state).toBe("delivered");
     svc.stop();
     expect(svc.health().running).toBe(false);
+  });
+  it("authenticates durable acceptedAt proof for an inflight split while ordinary stale ingress stays strict", () => {
+    const dir=mkdtempSync(join(tmpdir(),"notify-durable-proof-")),root=join(dir,"receiver"),g=pair(),r=pair(),authority=join(dir,"authority"),secret="durable-authority-secret",event=make("pull_request",g.privateKey,r.privateKey,100,["src/proof.ts"],"evt-durable-proof"),file=`change-${event.eventId}.json`,receiptIds=["1".repeat(64),"2".repeat(64)],proof={schema:"nika.durable-change-acceptance.v1" as const,deliveryId:"fc9d4010-9429-11f1-90c6-ae463c0b0e9a",deliveryDigest:"3".repeat(64),eventId:event.eventId,noticeDigest:createHash("sha256").update(notificationPayload(event)).digest("hex"),acceptedAt:100,pendingBirthtimeMs:100,pendingMtimeMs:100,createdAt:event.createdAt,expiresAt:event.expiresAt,effectReceiptIds:receiptIds,proof:""};
+    writeFileSync(authority,secret,{mode:0o600});proof.proof=createHmac("sha256",secret).update(`${proof.deliveryId}\n${proof.deliveryDigest}\n${proof.eventId}\n${proof.noticeDigest}\n${proof.acceptedAt}\n${proof.pendingBirthtimeMs}\n${proof.pendingMtimeMs}\n${proof.createdAt}\n${proof.expiresAt}\n${proof.effectReceiptIds.join("\n")}`).digest("hex");
+    const cfg={root,nikaInbox:join(dir,"nika"),trust:keys(g,r),signingKey:"signing-key",durableAcceptanceAuthorityPath:authority,now:()=>2000};
+    mkdirSync(join(root,"inflight"),{recursive:true});mkdirSync(join(root,"incoming"),{recursive:true});writeFileSync(join(root,"inflight",file),JSON.stringify(event));writeFileSync(join(root,"incoming",`${file}.acceptance`),JSON.stringify(proof));
+    const svc=new ChangeNotificationService(cfg);svc.poll();expect(svc.receipt(event.eventId)?.state).toBe("delivered");expect(readdirSync(join(dir,"nika")).filter(x=>x.startsWith("1-")).length).toBe(1);svc.poll();expect(readdirSync(join(dir,"nika")).filter(x=>x.startsWith("1-")).length).toBe(1);
+    const stale=make("pull_request",g.privateKey,r.privateKey,100,["src/stale.ts"],"evt-stale-no-proof");writeFileSync(join(root,"incoming",`change-${stale.eventId}.json`),JSON.stringify(stale));svc.poll();expect(svc.receipt(stale.eventId)).toBeUndefined();expect(readFileSync(join(root,"receipts",`change-${stale.eventId}.json.error.json`),"utf8")).toContain("stale");
+    const forged=make("pull_request",g.privateKey,r.privateKey,100,["src/forged.ts"],"evt-forged-proof"),forgedFile=`change-${forged.eventId}.json`,bad={...proof,eventId:forged.eventId,noticeDigest:createHash("sha256").update(notificationPayload(forged)).digest("hex")};writeFileSync(join(root,"incoming",forgedFile),JSON.stringify(forged));writeFileSync(join(root,"incoming",`${forgedFile}.acceptance`),JSON.stringify(bad));svc.poll();expect(svc.receipt(forged.eventId)).toBeUndefined();expect(readFileSync(join(root,"receipts",`${forgedFile}.error.json`),"utf8")).toContain("authentication");
   });
   it("fails closed on delivery conflict and never overwrites the winner", () => {
     const dir = mkdtempSync(join(tmpdir(), "notify-")),

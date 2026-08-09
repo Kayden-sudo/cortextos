@@ -274,6 +274,7 @@ class Daemon {
         nikaInbox:join(this.ctxRoot,'inbox','nika'),
         trust:{gatewayKeyId:required('CTX_CHANGE_GATEWAY_KEY_ID'),gatewayPublicKey:required('CTX_CHANGE_GATEWAY_PUBLIC_KEY'),reviewKeyId:required('CTX_CHANGE_REVIEW_KEY_ID'),reviewPublicKey:required('CTX_CHANGE_REVIEW_PUBLIC_KEY')},
         signingKey:required('CTX_CHANGE_BUS_SIGNING_KEY'),
+        durableAcceptanceAuthorityPath:process.env.CTX_CHANGE_DURABLE_AUTHORITY_PATH,
       });
       this.changeNotificationService.start();
       console.log('[daemon] Change notification receiver enabled');

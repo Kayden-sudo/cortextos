@@ -1,15 +1,17 @@
-import { createHash, createHmac } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { chmodSync, existsSync, openSync, readFileSync, readdirSync, renameSync, closeSync, writeSync, fsyncSync, linkSync, unlinkSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { ensureDir } from '../utils/atomic.js';
 import { randomString } from '../utils/random.js';
 import { withFileLockSync } from '../utils/lock.js';
-import { DurableChangeNotificationReceiver, durableAtomicWriteSync, type DurableNotificationSink, type ReceiverTrust, type SignedChangeNotification } from '../workflow/change-notification-receiver.js';
+import { DurableChangeNotificationReceiver, durableAtomicWriteSync, notificationPayload, type DurableNotificationSink, type ReceiverTrust, type SignedChangeNotification } from '../workflow/change-notification-receiver.js';
 
-export interface ChangeNotificationServiceConfig { root:string; nikaInbox:string; trust:ReceiverTrust; signingKey:string; now?:()=>number; faults?:{afterDaemonReceipt?():void}; }
+export interface ChangeNotificationServiceConfig { root:string; nikaInbox:string; trust:ReceiverTrust; signingKey:string; durableAcceptanceAuthorityPath?:string; now?:()=>number; faults?:{afterDaemonReceipt?():void}; }
+interface DurableAcceptance {schema:'nika.durable-change-acceptance.v1';deliveryId:string;deliveryDigest:string;eventId:string;noticeDigest:string;acceptedAt:number;pendingBirthtimeMs:number;pendingMtimeMs:number;createdAt:number;expiresAt:number;effectReceiptIds:string[];proof:string;}
 export interface InboxPublicationFaults { duringTempWrite?():void; afterTempFsync?():void; afterPublish?():void; writeChunk?(fd:number,bytes:Buffer,offset:number,length:number):number; }
 function digest(s:string):string{return createHash('sha256').update(s).digest('hex');}
 function sign(key:string,id:string,text:string):string{return createHmac('sha256',key).update(`${id}:sam:nika:${text}`).digest('hex');}
+function acceptanceTuple(p:DurableAcceptance):string{return`${p.deliveryId}\n${p.deliveryDigest}\n${p.eventId}\n${p.noticeDigest}\n${p.acceptedAt}\n${p.pendingBirthtimeMs}\n${p.pendingMtimeMs}\n${p.createdAt}\n${p.expiresAt}\n${p.effectReceiptIds.join('\n')}`;}
 function writeAll(fd:number,bytes:Buffer,start:number,end:number,writer:(fd:number,bytes:Buffer,offset:number,length:number)=>number=writeSync):void{let offset=start;while(offset<end){const written=writer(fd,bytes,offset,end-offset);if(!Number.isSafeInteger(written)||written<=0||written>end-offset)throw new Error('durable inbox short write made no progress');offset+=written;}}
 
 export class DurableNikaInboxSink implements DurableNotificationSink {
@@ -37,10 +39,11 @@ export class ChangeNotificationService {
   }
   start(intervalMs=1000):void{if(this.timer)return;this.receiver.retryPending();this.poll();this.timer=setInterval(()=>this.poll(),intervalMs);this.timer.unref();}
   stop():void{if(this.timer)clearInterval(this.timer);this.timer=undefined;}
+  private durableAcceptance(file:string,event:SignedChangeNotification):{acceptedAt:number;path:string}|undefined{const candidates=[`${file}.acceptance`,join(this.incoming,`${basename(file)}.acceptance`)];const proofPath=candidates.find(existsSync);if(!proofPath)return undefined;if(!this.cfg.durableAcceptanceAuthorityPath)throw new Error('durable acceptance authority unavailable');const p=JSON.parse(readFileSync(proofPath,'utf8')) as DurableAcceptance;const integers=[p.acceptedAt,p.pendingBirthtimeMs,p.pendingMtimeMs,p.createdAt,p.expiresAt];if(p.schema!=='nika.durable-change-acceptance.v1'||p.eventId!==event.eventId||p.noticeDigest!==digest(notificationPayload(event))||p.createdAt!==event.createdAt||p.expiresAt!==event.expiresAt||!integers.every(Number.isSafeInteger)||p.acceptedAt!==p.pendingBirthtimeMs||p.acceptedAt!==p.pendingMtimeMs||p.acceptedAt<event.createdAt||p.acceptedAt>=event.expiresAt||!Array.isArray(p.effectReceiptIds)||p.effectReceiptIds.length!==2||p.effectReceiptIds.some(x=>!(/^[0-9a-f]{64}$/).test(x)))throw new Error('durable acceptance proof invalid');const expected=createHmac('sha256',readFileSync(this.cfg.durableAcceptanceAuthorityPath)).update(acceptanceTuple(p)).digest('hex');if(typeof p.proof!=='string'||p.proof.length!==expected.length||!timingSafeEqual(Buffer.from(p.proof),Buffer.from(expected)))throw new Error('durable acceptance authentication failed');return{acceptedAt:p.acceptedAt,path:proofPath};}
   poll():void{
     for(const source of [this.inflight,this.incoming])for(const file of readdirSync(source).filter(x=>x.endsWith('.json')).sort()){
       let path=join(source,file);if(source===this.incoming){const target=join(this.inflight,file);try{renameSync(path,target);}catch{continue;}path=target;}
-      try{const event=JSON.parse(readFileSync(path,'utf8')) as SignedChangeNotification;const receipt=this.receiver.receive(event);durableAtomicWriteSync(join(this.receipts,`${event.eventId}.json`),JSON.stringify(receipt));this.cfg.faults?.afterDaemonReceipt?.();renameSync(path,join(this.receipts,`${basename(file)}.accepted`));const dfd=openSync(this.receipts,'r');try{fsyncSync(dfd);}finally{closeSync(dfd);}}catch(err){durableAtomicWriteSync(join(this.receipts,`${basename(file)}.error.json`),JSON.stringify({error:err instanceof Error?err.message:String(err)}));}
+      try{const event=JSON.parse(readFileSync(path,'utf8')) as SignedChangeNotification,acceptance=this.durableAcceptance(path,event);const receipt=this.receiver.receive(event,acceptance?.acceptedAt);durableAtomicWriteSync(join(this.receipts,`${event.eventId}.json`),JSON.stringify(receipt));this.cfg.faults?.afterDaemonReceipt?.();renameSync(path,join(this.receipts,`${basename(file)}.accepted`));if(acceptance)renameSync(acceptance.path,join(this.receipts,`${basename(file)}.acceptance.accepted`));const errorPath=join(this.receipts,`${basename(file)}.error.json`);if(existsSync(errorPath))unlinkSync(errorPath);const dfd=openSync(this.receipts,'r');try{fsyncSync(dfd);}finally{closeSync(dfd);}}catch(err){durableAtomicWriteSync(join(this.receipts,`${basename(file)}.error.json`),JSON.stringify({error:err instanceof Error?err.message:String(err)}));}
     }
   }
   health(){return{running:Boolean(this.timer),...this.receiver.health()};}
