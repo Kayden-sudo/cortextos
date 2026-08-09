@@ -83,6 +83,19 @@ describe("daemon-owned durable change notification receiver", () => {
       ),
     ).toThrow(/changed payload/);
   });
+  it("requires the exact raw V11 discriminator before persistence or effect", () => {
+    const x = fixture(), good = make("pull_request", x.g.privateKey, x.r.privateKey, 100);
+    for (const invalid of [
+      (({ schema: _schema, ...rest }) => rest)(good),
+      { ...good, schema: "nika.signed-change-notification.v10" },
+      { ...good, schema: 11 },
+    ]) expect(() => x.rx.receive(invalid as SignedChangeNotification)).toThrow(/V11 schema invalid/);
+    expect(() => x.rx.receive({ schema: "nika.signed-change-notification.v11", notification: good } as unknown as SignedChangeNotification)).toThrow(/event kind invalid/);
+    expect(x.out).toHaveLength(0);
+    expect(x.rx.health()).toMatchObject({ pending: 0, delivered: 0 });
+    expect(x.rx.receive(good).state).toBe("delivered");
+    expect(x.out).toHaveLength(1);
+  });
   it("persists pending before delivery and reconstructs retry after restart", () => {
     const dir = mkdtempSync(join(tmpdir(), "notify-")),
       g = pair(),
@@ -624,6 +637,7 @@ function make(
   eventId = `evt-${kind}`,
 ): SignedChangeNotification {
   const e = {
+    schema: "nika.signed-change-notification.v11" as const,
     eventId,
     kind,
     repository: "Kayden-sudo/nika-brain",

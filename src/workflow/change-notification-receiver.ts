@@ -7,6 +7,7 @@ import { withFileLockSync } from '../utils/lock.js';
 
 export type ChangeNotificationKind = 'register' | 'create' | 'push' | 'pull_request' | 'merge';
 export interface SignedChangeNotification {
+  schema: 'nika.signed-change-notification.v11';
   eventId: string; kind: ChangeNotificationKind; repository: string; actor: string;
   baseSha: string; headSha: string; diffSha256: string; changedPaths: string[];
   createdAt: number; expiresAt: number; gatewayKeyId: string; reviewKeyId: string;
@@ -60,6 +61,7 @@ export class DurableChangeNotificationReceiver {
   receiptFor(eventId:string):ReceiverReceipt|undefined{return withFileLockSync(this.lockDir,()=>{const e=this.read().events[eventId];return e?this.receipt(eventId,e):undefined;});}
   private retryOne(eventId:string):ReceiverReceipt{return withFileLockSync(this.lockDir,()=>{const state=this.read(),e=state.events[eventId];assert(e?.state==='pending','pending event missing');const accepted=this.sink.accept(e.deliveryId,e.text);e.state='delivered';e.receiptId=accepted.receiptId;e.updatedAt=this.now();this.write(state);return this.receipt(eventId,e);});}
   private validate(event:SignedChangeNotification):{digest:string;text:string;deliveryId:string}{
+    assert(event?.schema==='nika.signed-change-notification.v11','V11 schema invalid');
     assert(ID.test(event.eventId),'event ID invalid'); assert(['register','create','push','pull_request','merge'].includes(event.kind),'event kind invalid');
     assert(REPO.test(event.repository)&&ID.test(event.actor),'public identity invalid'); assert(SHA.test(event.baseSha)&&SHA.test(event.headSha)&&SHA256.test(event.diffSha256),'Git identity invalid');
     assert(event.changedPaths.length>0&&event.changedPaths.every(p=>PATH.test(p)),'changed paths invalid'); assert(!FORBIDDEN.test(JSON.stringify(event)),'secret, PII, or cortextOS material denied');
