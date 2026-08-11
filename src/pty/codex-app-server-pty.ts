@@ -786,6 +786,17 @@ export class CodexAppServerPTY {
             queueMicrotask(() => this._onCapacityExhausted?.(capacityEvidence));
           }
         }
+        // app-server emits `error` notifications for each transport retry as
+        // well as for terminal turn failures. A retryable notification is
+        // progress metadata, not a turn boundary: rejecting completion here
+        // detaches the adapter from the still-running native turn, drops the
+        // injected Telegram input from our queue, and lets later turns race the
+        // reconnecting one. Keep the active completion promise bound until the
+        // native runtime either emits turn/completed or a terminal error.
+        if (params.willRetry === true) {
+          this._outputBuffer.push('[codex-app-server] retryable error retained active turn\n');
+          break;
+        }
         this.rejectTurnCompletion(new Error(JSON.stringify(params)));
         break;
       case 'thread/tokenUsage/updated':

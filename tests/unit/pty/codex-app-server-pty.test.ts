@@ -499,6 +499,56 @@ Reply using: cortextos bus send-telegram 7940429114 '<your reply>'
 
     internals.handleRpcMessage({ method: 'turn/completed', params: {} });
   });
+
+  it('keeps the active turn attached across retryable transport errors', async () => {
+    requestMock.mockResolvedValue({ result: {} });
+    const pty = makeReadyPty();
+    const internals = pty as unknown as { handleRpcMessage(message: unknown): void };
+
+    pty.write('first');
+    pty.write('\r');
+    await Promise.resolve();
+    await Promise.resolve();
+
+    pty.write('second');
+    pty.write('\r');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(requestMock).toHaveBeenCalledTimes(1);
+
+    internals.handleRpcMessage({
+      method: 'error',
+      params: {
+        error: {
+          message: 'Reconnecting... 1/5',
+          codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } },
+        },
+        willRetry: true,
+      },
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // The native turn is still retrying. The queued Telegram/user turn must
+    // not start until that same turn reaches its real completion boundary.
+    expect(requestMock).toHaveBeenCalledTimes(1);
+    expect(pty.getOutputBuffer().getRecent()).toContain(
+      '[codex-app-server] retryable error retained active turn',
+    );
+
+    internals.handleRpcMessage({ method: 'turn/completed', params: {} });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(requestMock).toHaveBeenCalledTimes(2);
+    expect(requestMock).toHaveBeenLastCalledWith('turn/start', {
+      threadId: 'thread-1',
+      input: [{ type: 'text', text: 'second', text_elements: [] }],
+      approvalPolicy: 'never',
+      sandboxPolicy: { type: 'dangerFullAccess' },
+    });
+
+    internals.handleRpcMessage({ method: 'turn/completed', params: {} });
+  });
 });
 
 describe('CodexAppServerPTY authoritative capacity signal', () => {
