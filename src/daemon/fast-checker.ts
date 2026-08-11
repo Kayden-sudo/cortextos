@@ -8,6 +8,7 @@ import { checkInbox, ackInbox } from '../bus/message.js';
 import { updateApproval } from '../bus/approval.js';
 import { AgentProcess } from './agent-process.js';
 import type { TelegramAPI } from '../telegram/api.js';
+import { cacheLastSent, logOutboundMessage } from '../telegram/logging.js';
 import { KEYS } from '../pty/inject.js';
 import { stripControlChars, sanitizeForPtyInjection, wrapFenceSafe } from '../utils/validate.js';
 
@@ -31,6 +32,12 @@ const GARBLE_PERSIST_CYCLES = 5;
 // confirmed wedge inside the window escalates to the orchestrator instead of
 // looping a restart.
 const GARBLE_RATE_WINDOW_MS = 60 * 60 * 1000;
+
+// A human Telegram turn is priority-queued, but a safe active tool call is not
+// interrupted. If that foreground step runs long, acknowledge the human once so
+// the bot never appears dead while preserving the in-flight work and thread.
+const HUMAN_REPLY_ACK_AFTER_MS = 45_000;
+const HUMAN_REPLY_ACK_TEXT = 'Bien reçu — je termine l’étape en cours et je te réponds juste après.';
 
 /**
  * Detect the malformed-tool-call garble signature in recent PTY output.
@@ -102,6 +109,7 @@ export class FastChecker {
   private typingLastSent: number = 0;
   // Hook-based typing: track when we last injected a Telegram message (ms)
   private lastMessageInjectedAt: number = 0;
+  private humanAckSentForInjectionAt: number = 0;
   // Track outbound message log size to detect when agent sends a reply
   private outboundLogSize: number = 0;
   // Track stdout log size to detect when agent is actively producing output
@@ -309,8 +317,12 @@ export class FastChecker {
     }
 
     // Typing indicator: send while Claude is actively working
-    if (this.chatId && this.telegramApi && this.isAgentActive()) {
-      await this.sendTyping(this.telegramApi, this.chatId);
+    if (this.chatId && this.telegramApi) {
+      const active = this.isAgentActive();
+      if (active) {
+        await this.sendTyping(this.telegramApi, this.chatId);
+        await this.maybeSendDelayedHumanAck();
+      }
     }
 
     // Context monitor: check usage thresholds and fire warnings/handoffs
@@ -1564,6 +1576,42 @@ Reply using: cortextos bus send-telegram ${chatId} '<your reply>'
       return this.lastMessageInjectedAt > idleTs;
     } catch {
       return true; // Can't read flag — assume still active
+    }
+  }
+
+  /**
+   * Send one daemon-owned acknowledgement when a human message has waited behind
+   * a non-interruptible active step. This does not complete, cancel, or reorder
+   * the agent turn; it only closes the user-visible silence window.
+   */
+  private async maybeSendDelayedHumanAck(now: number = Date.now()): Promise<void> {
+    if (!this.telegramApi || !this.chatId || this.lastMessageInjectedAt === 0) return;
+    if (now - this.lastMessageInjectedAt < HUMAN_REPLY_ACK_AFTER_MS) return;
+    if (this.humanAckSentForInjectionAt === this.lastMessageInjectedAt) return;
+
+    try {
+      const response = await this.telegramApi.sendMessage(
+        this.chatId,
+        HUMAN_REPLY_ACK_TEXT,
+        undefined,
+        { parseMode: null },
+      );
+      const messageId = response?.result?.message_id ?? response?.message_id;
+      if (typeof messageId === 'number') {
+        logOutboundMessage(
+          this.paths.ctxRoot,
+          this.agent.name,
+          this.chatId,
+          HUMAN_REPLY_ACK_TEXT,
+          messageId,
+          { parseMode: 'none' },
+        );
+        cacheLastSent(this.paths.ctxRoot, this.agent.name, this.chatId, HUMAN_REPLY_ACK_TEXT);
+      }
+      this.humanAckSentForInjectionAt = this.lastMessageInjectedAt;
+      this.log(`Human reply SLA acknowledgement sent after ${HUMAN_REPLY_ACK_AFTER_MS / 1000}s`);
+    } catch (err) {
+      this.log(`Human reply SLA acknowledgement failed: ${err}`);
     }
   }
 }

@@ -24,7 +24,7 @@ function createMockTelegramApi() {
     sendChatAction: vi.fn().mockResolvedValue({ ok: true }),
     answerCallbackQuery: vi.fn().mockResolvedValue({ ok: true }),
     editMessageText: vi.fn().mockResolvedValue({ ok: true }),
-    sendMessage: vi.fn().mockResolvedValue({ ok: true }),
+    sendMessage: vi.fn().mockResolvedValue({ ok: true, result: { message_id: 777 } }),
   } as any;
 }
 
@@ -371,6 +371,50 @@ describe('FastChecker', () => {
       const sendTyping = (checker as any).sendTyping.bind(checker);
       // Should not throw
       await expect(sendTyping(api, '12345')).resolves.toBeUndefined();
+    });
+  });
+
+  describe('human reply SLA acknowledgement', () => {
+    it('sends and logs exactly one acknowledgement after 45 seconds of active work', async () => {
+      const agent = createMockAgent('ipurple');
+      const api = createMockTelegramApi();
+      const checker = new FastChecker(agent, paths, '/tmp/framework', {
+        telegramApi: api,
+        chatId: '7902084931',
+      });
+      const injectedAt = Date.now() - 46_000;
+      (checker as any).lastMessageInjectedAt = injectedAt;
+
+      await (checker as any).maybeSendDelayedHumanAck(Date.now());
+      await (checker as any).maybeSendDelayedHumanAck(Date.now() + 5_000);
+
+      expect(api.sendMessage).toHaveBeenCalledTimes(1);
+      expect(api.sendMessage).toHaveBeenCalledWith(
+        '7902084931',
+        'Bien reçu — je termine l’étape en cours et je te réponds juste après.',
+        undefined,
+        { parseMode: null },
+      );
+      const log = readFileSync(join(paths.ctxRoot, 'logs', 'ipurple', 'outbound-messages.jsonl'), 'utf-8');
+      expect(log).toContain('"message_id":777');
+      expect(log).toContain('"parse_mode":"none"');
+      expect(readFileSync(join(paths.ctxRoot, 'state', 'ipurple', 'last-telegram-7902084931.txt'), 'utf-8'))
+        .toContain('Bien reçu');
+    });
+
+    it('does not acknowledge before the 45 second threshold', async () => {
+      const agent = createMockAgent();
+      const api = createMockTelegramApi();
+      const checker = new FastChecker(agent, paths, '/tmp/framework', {
+        telegramApi: api,
+        chatId: '12345',
+      });
+      const now = Date.now();
+      (checker as any).lastMessageInjectedAt = now - 44_999;
+
+      await (checker as any).maybeSendDelayedHumanAck(now);
+
+      expect(api.sendMessage).not.toHaveBeenCalled();
     });
   });
 
