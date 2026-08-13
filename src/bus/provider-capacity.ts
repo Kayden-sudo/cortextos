@@ -1,13 +1,18 @@
 import { execFile } from 'child_process';
-import { mkdirSync, renameSync, writeFileSync } from 'fs';
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'crypto';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs';
 import { join } from 'path';
 
 export interface ProviderCapacitySentinel {
   runtime: 'claude-code';
   status: 'available';
   probe: 'live_authenticated_request';
+  generation: string;
+  model: string;
+  output_sha256: string;
   observed_at: string;
   expires_at: string;
+  signature: string;
 }
 
 type ProbeRunner = (command: string, args: string[], options: { timeout: number; maxBuffer: number },
@@ -33,12 +38,20 @@ export async function produceProviderCapacitySentinel(
   });
   if (stdout.trim() !== expected) throw new Error('authenticated Claude capacity probe returned unexpected output');
   const observed = now.toISOString();
-  const sentinel: ProviderCapacitySentinel = {
+  const unsigned = {
     runtime,
     status: 'available',
     probe: 'live_authenticated_request',
+    generation: randomUUID(),
+    model,
+    output_sha256: createHash('sha256').update(expected).digest('hex'),
     observed_at: observed,
     expires_at: new Date(now.getTime() + 5 * 60_000).toISOString(),
+  } as const;
+  const key = readFileSync(join(ctxRoot, 'config', 'bus-signing-key'), 'utf8').trim();
+  const sentinel: ProviderCapacitySentinel = {
+    ...unsigned,
+    signature: createHmac('sha256', key).update(JSON.stringify(unsigned)).digest('hex'),
   };
   const dir = join(ctxRoot, 'state', 'provider-capacity');
   const path = join(dir, `${runtime}.json`);
@@ -47,4 +60,21 @@ export async function produceProviderCapacitySentinel(
   writeFileSync(tmp, `${JSON.stringify(sentinel, null, 2)}\n`, { mode: 0o600 });
   renameSync(tmp, path);
   return { path, sentinel };
+}
+
+/** Isolated verifier for producer proof; transition integration is deliberately out of scope. */
+export function verifyProviderCapacitySentinel(ctxRoot: string, sentinel: ProviderCapacitySentinel, now = new Date()): boolean {
+  try {
+    const { signature, ...unsigned } = sentinel;
+    if (sentinel.runtime !== 'claude-code' || sentinel.status !== 'available' || sentinel.probe !== 'live_authenticated_request') return false;
+    if (!sentinel.generation || !sentinel.model || sentinel.output_sha256 !== createHash('sha256').update('CLAUDE_RECOVERY_OK').digest('hex')) return false;
+    const observed = Date.parse(sentinel.observed_at);
+    const expires = Date.parse(sentinel.expires_at);
+    const instant = now.getTime();
+    if (!Number.isFinite(observed) || !Number.isFinite(expires) || observed > instant || instant - observed > 5 * 60_000
+      || expires <= instant || expires < observed || expires - observed > 10 * 60_000) return false;
+    const key = readFileSync(join(ctxRoot, 'config', 'bus-signing-key'), 'utf8').trim();
+    const expected = createHmac('sha256', key).update(JSON.stringify(unsigned)).digest('hex');
+    return timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(signature, 'hex'));
+  } catch { return false; }
 }
