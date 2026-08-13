@@ -989,6 +989,19 @@ export class AgentProcess {
     return begun.record;
   }
 
+  /** Daemon-only stale-request replacement. It never stops or starts a provider. */
+  supersedeStaleProviderTransition(expectedRevision: number): ProviderTransitionRecord {
+    if (this.activeRuntime !== 'codex-app-server' || !(this.pty as CodexAppServerPTY | null)?.isIdle()) {
+      throw new Error('provider transition source is not idle');
+    }
+    const ids = this.readCodexContinuityIds();
+    return this.providerTransition().supersedeRequested(expectedRevision, {
+      authoritativeProbe: true,
+      sourceSessionId: ids.sessionId,
+      sourceLastCompletedTurnId: ids.turnId,
+    });
+  }
+
   /** Timeout is state-only: unfreeze/defer and retain the healthy Codex PTY. */
   timeoutProviderTransitionCheckpoint(expectedRevision: number, now?: string): ProviderTransitionRecord {
     return this.providerTransition().timeoutCheckpoint(expectedRevision, now);

@@ -294,6 +294,32 @@ describe('provider-transition protocol tests 1-22', () => {
     const x = checkpointed();
     expect(() => x.machine.approve(x.requested.revision, 'nika', x.checkpoint.checkpoint_sha256!)).toThrow('CAS mismatch');
   });
+
+  it('22b supersedes only a stale unfrozen request and archives exact prior bytes', () => {
+    const root = mkdtempSync(join(tmpdir(), 'provider-transition-')); roots.push(root);
+    const machine = new ProviderTransitionCheckpoint(root, 'nika', join(root, 'workspace'));
+    const requested = machine.request({ authoritativeProbe: true, fromRuntime: 'codex-app-server', toRuntime: 'claude-code',
+      sourceSessionId: 'codex-session-1', sourceLastCompletedTurnId: 'turn-9', now: '2026-07-22T17:00:00Z' })!;
+    expect(() => machine.supersedeRequested(requested.revision, {
+      authoritativeProbe: true,
+      sourceSessionId: requested.source_session_id,
+      sourceLastCompletedTurnId: requested.source_last_completed_turn_id,
+    })).toThrow('still current');
+    const replacement = machine.supersedeRequested(requested.revision, {
+      authoritativeProbe: true,
+      sourceSessionId: 'codex-session-2',
+      sourceLastCompletedTurnId: 'turn-10',
+      now: '2026-07-22T18:00:00Z',
+    });
+    expect(replacement).toMatchObject({ revision: 2, phase: 'requested', source_session_id: 'codex-session-2', source_last_completed_turn_id: 'turn-10' });
+    expect(replacement.transition_id).not.toBe(requested.transition_id);
+    const history = join(root, 'state/nika/provider-transition-history', `${requested.transition_id}-r1.json`);
+    expect(JSON.parse(readFileSync(history, 'utf8'))).toEqual(requested);
+    expect(statSync(history).mode & 0o222).toBe(0);
+    expect(() => machine.supersedeRequested(requested.revision, {
+      authoritativeProbe: true, sourceSessionId: 'codex-session-3', sourceLastCompletedTurnId: 'turn-11',
+    })).toThrow('CAS mismatch');
+  });
 });
 
 describe('23 gold Nika acceptance suite', () => {

@@ -233,6 +233,54 @@ export class ProviderTransitionCheckpoint {
     return record;
   }
 
+  /** Replace only a stale, unfrozen requested record and retain it as immutable audit evidence. */
+  supersedeRequested(expectedRevision: number, input: {
+    authoritativeProbe: boolean;
+    sourceSessionId: string;
+    sourceLastCompletedTurnId: string;
+    now?: string;
+  }): ProviderTransitionRecord {
+    if (!input.authoritativeProbe) throw new Error('authoritative recovery probe required');
+    const record = this.expect('requested', expectedRevision);
+    if (record.injection_frozen || record.checkpoint_request_count !== 0) throw new Error('cannot supersede a frozen checkpoint request');
+    if (record.source_session_id === input.sourceSessionId
+      && record.source_last_completed_turn_id === input.sourceLastCompletedTurnId) {
+      throw new Error('provider transition source boundary is still current');
+    }
+    const historyDir = join(this.stateDir, 'provider-transition-history');
+    ensureDir(historyDir);
+    const historyPath = join(historyDir, `${record.transition_id}-r${record.revision}.json`);
+    const fd = openSync(historyPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o400);
+    try { writeFileSync(fd, `${JSON.stringify(record, null, 2)}\n`, 'utf8'); fsyncSync(fd); } finally { closeSync(fd); }
+    const replacement = this.newRequestedRecord({
+      fromRuntime: record.from_runtime,
+      toRuntime: record.to_runtime,
+      sourceSessionId: input.sourceSessionId,
+      sourceLastCompletedTurnId: input.sourceLastCompletedTurnId,
+      now: input.now,
+      revision: record.revision + 1,
+    });
+    this.atomicRecord(replacement);
+    return replacement;
+  }
+
+  private newRequestedRecord(input: {
+    fromRuntime: string; toRuntime: string; sourceSessionId: string; sourceLastCompletedTurnId: string; now?: string; revision?: number;
+  }): ProviderTransitionRecord {
+    return {
+      version: 1, revision: input.revision ?? 1, transition_id: randomUUID(), phase: 'requested',
+      from_runtime: input.fromRuntime, to_runtime: input.toRuntime,
+      source_session_id: input.sourceSessionId, source_last_completed_turn_id: input.sourceLastCompletedTurnId,
+      requested_at: input.now ?? new Date().toISOString(), checkpoint_path: null, checkpoint_sha256: null,
+      checkpoint_sidecar_path: null, source_ack_at: null, nika_approval_at: null, target_started_at: null,
+      target_session_id: null, target_ack_at: null, nika_restore_verified_at: null, sam_release_at: null,
+      queue_reconciled_at: null, queue_reconciliation_hash: null, invalidated_at: null, invalidation_reason: null,
+      failure_reason: null, defer_reason: null, injection_frozen: false, checkpoint_request_at: null,
+      checkpoint_deadline_at: null, checkpoint_request_count: 0, daemon_begin_receipt: null,
+      material_snapshot: null, shared_writers: [], in_flight_actions: [], receipts: [],
+    };
+  }
+
   beginCheckpoint(expectedRevision: number, input: QuiescenceInput, daemonReceipt: DaemonQuiescenceReceipt | null = null): { record: ProviderTransitionRecord; instruction: string } {
     const record = this.expect('requested', expectedRevision);
     if (record.injection_frozen || record.checkpoint_request_count !== 0) throw new Error('checkpoint request is non-replayable');

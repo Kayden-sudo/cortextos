@@ -1,0 +1,37 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { produceProviderCapacitySentinel } from '../../../src/bus/provider-capacity.js';
+
+const roots: string[] = [];
+afterEach(() => { while (roots.length) rmSync(roots.pop()!, { recursive: true, force: true }); });
+
+describe('authenticated provider capacity sentinel', () => {
+  it('writes a bounded atomic sentinel only after exact authenticated output', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'provider-capacity-')); roots.push(root);
+    const now = new Date('2026-08-13T12:00:00.000Z');
+    const runner = (command: string, args: string[], options: { timeout: number; maxBuffer: number }, callback: (error: Error | null, stdout: string, stderr: string) => void) => {
+      expect(command).toBe('claude');
+      expect(args).toContain('claude-sonnet-4-6');
+      expect(options).toEqual({ timeout: 45_000, maxBuffer: 16 * 1024 });
+      callback(null, 'CLAUDE_RECOVERY_OK\n', '');
+    };
+    const result = await produceProviderCapacitySentinel(root, 'claude-code', undefined, runner, now);
+    expect(result.sentinel).toEqual({ runtime: 'claude-code', status: 'available', probe: 'live_authenticated_request',
+      observed_at: '2026-08-13T12:00:00.000Z', expires_at: '2026-08-13T12:05:00.000Z' });
+    expect(JSON.parse(readFileSync(result.path, 'utf8'))).toEqual(result.sentinel);
+    expect(statSync(result.path).mode & 0o077).toBe(0);
+  });
+
+  it.each([
+    ['wrong output', null, 'NOT_OK', ''],
+    ['stderr', null, 'CLAUDE_RECOVERY_OK', 'warning'],
+    ['runner failure', new Error('429'), '', ''],
+  ])('does not publish on %s', async (_label, error, stdout, stderr) => {
+    const root = mkdtempSync(join(tmpdir(), 'provider-capacity-')); roots.push(root);
+    const runner = (_command: string, _args: string[], _options: { timeout: number; maxBuffer: number }, callback: (error: Error | null, stdout: string, stderr: string) => void) => callback(error, stdout, stderr);
+    await expect(produceProviderCapacitySentinel(root, 'claude-code', undefined, runner)).rejects.toThrow();
+    expect(existsSync(join(root, 'state/provider-capacity/claude-code.json'))).toBe(false);
+  });
+});

@@ -1592,6 +1592,8 @@ export class AgentManager {
           revision,
           (data.shared_writers as unknown as QuiescenceInput['sharedWriters']) ?? [],
         );
+      case 'supersede-requested':
+        return entry.process.supersedeStaleProviderTransition(revision);
       case 'checkpoint': {
         const consume = this.authorizeProviderTransitionReceipt(agentName, action, revision, data, agentName);
         const input = data.input as unknown as CheckpointInput;

@@ -20,6 +20,7 @@ import { addCron, removeCron, readCrons, updateCron as updateCronDef, getCronByN
 import { nextFireFromCron } from '../daemon/cron-scheduler.js';
 import { queryKnowledgeBase, ingestKnowledgeBase, ensureKBDirs } from '../bus/knowledge-base.js';
 import { checkUsageApi, refreshOAuthToken, rotateOAuth, loadAccounts, ALERT_5H, ALERT_7D } from '../bus/oauth.js';
+import { produceProviderCapacitySentinel } from '../bus/provider-capacity.js';
 import { resolvePaths } from '../utils/paths.js';
 import { resolveEnv, resolveTargetAgentDir } from '../utils/env.js';
 import { IPCClient } from '../daemon/ipc-server.js';
@@ -2167,7 +2168,7 @@ busCommand
   .command('provider-transition-control')
   .description('Privileged CAS control for an approval-gated provider transition')
   .argument('<agent>', 'Agent name')
-  .argument('<action>', 'begin|checkpoint|approve|cutover|target-ready|restore-verified|reconcile-queues|release|timeout|material-check')
+  .argument('<action>', 'begin|begin-quiescent|supersede-requested|checkpoint|approve|cutover|target-ready|restore-verified|reconcile-queues|release|timeout|material-check')
   .requiredOption('--data <json>', 'Action payload JSON containing revision and bound receipt/input fields')
   .action(async (agent: string, action: string, opts: { data: string }) => {
     validateAgentName(agent);
@@ -2550,6 +2551,18 @@ busCommand
   .action(() => runHook('hook-loop-detector'));
 
 // --- OAuth token rotation commands ---
+
+busCommand
+  .command('probe-provider-capacity')
+  .description('Run a bounded authenticated provider probe and atomically publish a short-lived recovery sentinel')
+  .option('--runtime <runtime>', 'Provider runtime (currently claude-code)', 'claude-code')
+  .option('--model <model>', 'Explicit Claude model for the authenticated probe', 'claude-sonnet-4-6')
+  .action(async (opts: { runtime: string; model: string }) => {
+    if (opts.runtime !== 'claude-code') throw new Error(`unsupported provider runtime: ${opts.runtime}`);
+    const env = resolveEnv();
+    const result = await produceProviderCapacitySentinel(env.ctxRoot, opts.runtime, opts.model);
+    console.log(JSON.stringify(result, null, 2));
+  });
 
 busCommand
   .command('check-usage-api')
