@@ -1587,6 +1587,11 @@ export class AgentManager {
         });
         consume(); return result;
       }
+      case 'begin-quiescent':
+        return entry.process.beginProviderTransitionCheckpointQuiescent(
+          revision,
+          (data.shared_writers as unknown as QuiescenceInput['sharedWriters']) ?? [],
+        );
       case 'checkpoint': {
         const consume = this.authorizeProviderTransitionReceipt(agentName, action, revision, data, agentName);
         const input = data.input as unknown as CheckpointInput;

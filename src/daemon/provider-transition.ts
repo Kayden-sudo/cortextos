@@ -64,6 +64,18 @@ export interface MaterialSnapshot {
   watched_paths?: Array<{ path: string; sha256: string }>;
 }
 
+export interface DaemonQuiescenceReceipt {
+  version: 1;
+  transition_id: string;
+  revision: number;
+  source_session_id: string;
+  source_last_completed_turn_id: string;
+  observed_idle: true;
+  observed_at: string;
+  queue_snapshot_sha256: string;
+  signature: string;
+}
+
 export interface ProviderTransitionRecord {
   version: 1;
   revision: number;
@@ -94,6 +106,7 @@ export interface ProviderTransitionRecord {
   checkpoint_request_at: string | null;
   checkpoint_deadline_at: string | null;
   checkpoint_request_count: number;
+  daemon_begin_receipt: DaemonQuiescenceReceipt | null;
   material_snapshot: MaterialSnapshot | null;
   shared_writers: SharedWriter[];
   in_flight_actions: InFlightAction[];
@@ -210,6 +223,7 @@ export class ProviderTransitionCheckpoint {
       checkpoint_request_at: null,
       checkpoint_deadline_at: null,
       checkpoint_request_count: 0,
+      daemon_begin_receipt: null,
       material_snapshot: null,
       shared_writers: [],
       in_flight_actions: [],
@@ -219,7 +233,7 @@ export class ProviderTransitionCheckpoint {
     return record;
   }
 
-  beginCheckpoint(expectedRevision: number, input: QuiescenceInput): { record: ProviderTransitionRecord; instruction: string } {
+  beginCheckpoint(expectedRevision: number, input: QuiescenceInput, daemonReceipt: DaemonQuiescenceReceipt | null = null): { record: ProviderTransitionRecord; instruction: string } {
     const record = this.expect('requested', expectedRevision);
     if (record.injection_frozen || record.checkpoint_request_count !== 0) throw new Error('checkpoint request is non-replayable');
     this.assertQuiescence(input.idle, input.sharedWriters, input.inFlightActions);
@@ -232,6 +246,7 @@ export class ProviderTransitionCheckpoint {
       checkpoint_request_at: now,
       checkpoint_deadline_at: new Date(Date.parse(now) + 5 * 60_000).toISOString(),
       checkpoint_request_count: 1,
+      daemon_begin_receipt: daemonReceipt,
       material_snapshot: input.materialSnapshot,
       shared_writers: input.sharedWriters,
       in_flight_actions: input.inFlightActions,
@@ -319,6 +334,7 @@ export class ProviderTransitionCheckpoint {
       checkpoint_request_at: null,
       checkpoint_deadline_at: null,
       checkpoint_request_count: 0,
+      daemon_begin_receipt: null,
       material_snapshot: null,
       shared_writers: [],
       in_flight_actions: [],
@@ -429,6 +445,7 @@ export class ProviderTransitionCheckpoint {
       checkpoint_request_at: null,
       checkpoint_deadline_at: null,
       checkpoint_request_count: 0,
+      daemon_begin_receipt: null,
       material_snapshot: null,
       receipts: [],
     };

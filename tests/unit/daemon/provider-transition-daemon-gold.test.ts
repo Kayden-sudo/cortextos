@@ -10,6 +10,7 @@ let claudeExit: ((code: number, signal?: number) => void) | null = null;
 const codex = {
   spawn: vi.fn().mockResolvedValue(undefined), write: vi.fn(), getPid: vi.fn(() => 10), isAlive: vi.fn(() => true),
   isIdle: vi.fn(() => true), getOutputBuffer: vi.fn(() => ({ isBootstrapped: () => true })),
+  onCapacityExhausted: vi.fn(),
   onExit: vi.fn((cb: typeof codexExit) => { codexExit = cb; }),
   kill: vi.fn(() => { codexExit?.(0, 0); }), setTelegramHandle: vi.fn(),
 };
@@ -94,6 +95,53 @@ afterEach(() => {
 });
 
 describe('provider transition daemon gold', () => {
+  it('daemon-binds and CAS-consumes a quiescent begin receipt without a source prompt', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'provider-daemon-quiescent-')); roots.push(root);
+    const workspace = join(root, 'orgs/cortex/agents/nika'); mkdirSync(workspace, { recursive: true });
+    for (const path of ['state/oauth', 'state/nika', 'logs/nika', 'inbox/nika', 'outbox/nika', 'config']) mkdirSync(join(root, path), { recursive: true });
+    writeFileSync(join(root, 'config/bus-signing-key'), 'daemon-key');
+    writeFileSync(join(root, 'state/oauth/cap-mode'), 'both-capped');
+    writeFileSync(join(root, 'state/nika/codex-app-server-thread.json'), JSON.stringify({ thread_id: 'codex-thread' }));
+    writeFileSync(join(root, 'state/nika/context_status.json'), JSON.stringify({ session_id: 'codex-thread' }));
+    writeFileSync(join(root, 'logs/nika/codex-tokens.jsonl'), `${JSON.stringify({ session_id: 'codex-thread', turn_id: 'turn-9' })}\n`);
+    const env = { instanceId: 'test', ctxRoot: root, frameworkRoot: root, agentName: 'nika', agentDir: workspace, org: 'cortex', projectRoot: root };
+    const process = new AgentProcess('nika', env, { runtime: 'claude-code' });
+    const control = productionControl(process, root);
+    await process.start(); await process.restorePrimaryAfterCap();
+    const requested = process.readProviderTransition()!;
+    const begun = await control('begin-quiescent', { revision: requested.revision, shared_writers: [] });
+    expect(begun.revision).toBe(requested.revision + 1);
+    expect(begun.injection_frozen).toBe(true);
+    expect(begun.daemon_begin_receipt).toMatchObject({
+      transition_id: requested.transition_id, revision: requested.revision,
+      source_session_id: 'codex-thread', source_last_completed_turn_id: 'turn-9', observed_idle: true,
+    });
+    expect(begun.daemon_begin_receipt?.signature).toMatch(/^[a-f0-9]{64}$/);
+    await expect(control('begin-quiescent', { revision: requested.revision, shared_writers: [] }))
+      .rejects.toThrow('requested CAS mismatch');
+  });
+
+  it('rejects daemon quiescent begin when the completed source turn advanced', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'provider-daemon-stale-')); roots.push(root);
+    const workspace = join(root, 'orgs/cortex/agents/nika'); mkdirSync(workspace, { recursive: true });
+    for (const path of ['state/oauth', 'state/nika', 'logs/nika', 'inbox/nika', 'outbox/nika', 'config']) mkdirSync(join(root, path), { recursive: true });
+    writeFileSync(join(root, 'config/bus-signing-key'), 'daemon-key');
+    writeFileSync(join(root, 'state/oauth/cap-mode'), 'both-capped');
+    writeFileSync(join(root, 'state/nika/codex-app-server-thread.json'), JSON.stringify({ thread_id: 'codex-thread' }));
+    writeFileSync(join(root, 'state/nika/context_status.json'), JSON.stringify({ session_id: 'codex-thread' }));
+    const ledger = join(root, 'logs/nika/codex-tokens.jsonl');
+    writeFileSync(ledger, `${JSON.stringify({ session_id: 'codex-thread', turn_id: 'turn-9' })}\n`);
+    const env = { instanceId: 'test', ctxRoot: root, frameworkRoot: root, agentName: 'nika', agentDir: workspace, org: 'cortex', projectRoot: root };
+    const process = new AgentProcess('nika', env, { runtime: 'claude-code' });
+    const control = productionControl(process, root);
+    await process.start(); await process.restorePrimaryAfterCap();
+    const requested = process.readProviderTransition()!;
+    writeFileSync(ledger, `${JSON.stringify({ session_id: 'codex-thread', turn_id: 'turn-10' })}\n`);
+    await expect(control('begin-quiescent', { revision: requested.revision, shared_writers: [] }))
+      .rejects.toThrow('source boundary is stale');
+    expect(process.readProviderTransition()).toMatchObject({ revision: requested.revision, phase: 'requested', injection_frozen: false });
+  });
+
   it('verifies Codex is live after a target spawn exception before returning the failed record', async () => {
     const root = mkdtempSync(join(tmpdir(), 'provider-daemon-rollback-')); roots.push(root);
     const { process, control, approved } = await prepareApproved(root);
