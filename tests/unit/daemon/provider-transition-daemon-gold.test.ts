@@ -90,7 +90,7 @@ async function prepareApproved(root: string) {
 
 const roots: string[] = [];
 afterEach(() => {
-  vi.clearAllMocks(); codexExit = null; claudeExit = null;
+  vi.clearAllMocks(); codex.isIdle.mockReset().mockReturnValue(true); codexExit = null; claudeExit = null;
   while (roots.length) rmSync(roots.pop()!, { recursive: true, force: true });
 });
 
@@ -140,6 +140,52 @@ describe('provider transition daemon gold', () => {
     await expect(control('begin-quiescent', { revision: requested.revision, shared_writers: [] }))
       .rejects.toThrow('source boundary is stale');
     expect(process.readProviderTransition()).toMatchObject({ revision: requested.revision, phase: 'requested', injection_frozen: false });
+  });
+
+  it('rejects a completed-turn interleave after material capture and before CAS', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'provider-daemon-interleave-')); roots.push(root);
+    const workspace = join(root, 'orgs/cortex/agents/nika'); mkdirSync(workspace, { recursive: true });
+    for (const path of ['state/oauth', 'state/nika', 'logs/nika', 'inbox/nika', 'outbox/nika', 'config']) mkdirSync(join(root, path), { recursive: true });
+    writeFileSync(join(root, 'config/bus-signing-key'), 'daemon-key');
+    writeFileSync(join(root, 'state/oauth/cap-mode'), 'both-capped');
+    writeFileSync(join(root, 'state/nika/codex-app-server-thread.json'), JSON.stringify({ thread_id: 'codex-thread' }));
+    writeFileSync(join(root, 'state/nika/context_status.json'), JSON.stringify({ session_id: 'codex-thread' }));
+    const ledger = join(root, 'logs/nika/codex-tokens.jsonl');
+    writeFileSync(ledger, `${JSON.stringify({ session_id: 'codex-thread', turn_id: 'turn-9' })}\n`);
+    const env = { instanceId: 'test', ctxRoot: root, frameworkRoot: root, agentName: 'nika', agentDir: workspace, org: 'cortex', projectRoot: root };
+    const process = new AgentProcess('nika', env, { runtime: 'claude-code' });
+    const control = productionControl(process, root);
+    await process.start(); await process.restorePrimaryAfterCap();
+    const requested = process.readProviderTransition()!;
+    const capture = process.captureProviderTransitionMaterialSnapshot.bind(process);
+    vi.spyOn(process, 'captureProviderTransitionMaterialSnapshot').mockImplementation((writers) => {
+      const snapshot = capture(writers);
+      writeFileSync(ledger, `${JSON.stringify({ session_id: 'codex-thread', turn_id: 'turn-10' })}\n`);
+      return snapshot;
+    });
+    await expect(control('begin-quiescent', { revision: requested.revision, shared_writers: [] }))
+      .rejects.toThrow('changed during quiescence capture');
+    expect(process.readProviderTransition()).toMatchObject({ revision: requested.revision, injection_frozen: false, daemon_begin_receipt: null });
+  });
+
+  it('rejects an idle-state interleave after material capture and before CAS', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'provider-daemon-idle-interleave-')); roots.push(root);
+    const workspace = join(root, 'orgs/cortex/agents/nika'); mkdirSync(workspace, { recursive: true });
+    for (const path of ['state/oauth', 'state/nika', 'logs/nika', 'inbox/nika', 'outbox/nika', 'config']) mkdirSync(join(root, path), { recursive: true });
+    writeFileSync(join(root, 'config/bus-signing-key'), 'daemon-key');
+    writeFileSync(join(root, 'state/oauth/cap-mode'), 'both-capped');
+    writeFileSync(join(root, 'state/nika/codex-app-server-thread.json'), JSON.stringify({ thread_id: 'codex-thread' }));
+    writeFileSync(join(root, 'state/nika/context_status.json'), JSON.stringify({ session_id: 'codex-thread' }));
+    writeFileSync(join(root, 'logs/nika/codex-tokens.jsonl'), `${JSON.stringify({ session_id: 'codex-thread', turn_id: 'turn-9' })}\n`);
+    const env = { instanceId: 'test', ctxRoot: root, frameworkRoot: root, agentName: 'nika', agentDir: workspace, org: 'cortex', projectRoot: root };
+    const process = new AgentProcess('nika', env, { runtime: 'claude-code' });
+    const control = productionControl(process, root);
+    await process.start(); await process.restorePrimaryAfterCap();
+    const requested = process.readProviderTransition()!;
+    codex.isIdle.mockReturnValueOnce(true).mockReturnValueOnce(false);
+    await expect(control('begin-quiescent', { revision: requested.revision, shared_writers: [] }))
+      .rejects.toThrow('changed during quiescence capture');
+    expect(process.readProviderTransition()).toMatchObject({ revision: requested.revision, injection_frozen: false, daemon_begin_receipt: null });
   });
 
   it('verifies Codex is live after a target spawn exception before returning the failed record', async () => {

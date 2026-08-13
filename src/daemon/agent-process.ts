@@ -967,16 +967,21 @@ export class AgentProcess {
       throw new Error('provider transition source boundary is stale');
     }
     const materialSnapshot = this.captureProviderTransitionMaterialSnapshot(sharedWriters);
+    const finalIds = this.readCodexContinuityIds();
+    if (!(this.pty as CodexAppServerPTY | null)?.isIdle()
+      || finalIds.sessionId !== ids.sessionId || finalIds.turnId !== ids.turnId) {
+      throw new Error('provider transition source boundary changed during quiescence capture');
+    }
     const observedAt = new Date().toISOString();
     const queueSnapshotSha256 = createHash('sha256').update(JSON.stringify(materialSnapshot)).digest('hex');
-    const unsigned = [record.transition_id, expectedRevision, ids.sessionId, ids.turnId, observedAt, queueSnapshotSha256].join(':');
+    const unsigned = [record.transition_id, expectedRevision, finalIds.sessionId, finalIds.turnId, observedAt, queueSnapshotSha256].join(':');
     const key = readFileSync(join(this.env.ctxRoot, 'config', 'bus-signing-key'), 'utf8').trim();
     const receipt: DaemonQuiescenceReceipt = {
       version: 1,
       transition_id: record.transition_id,
       revision: expectedRevision,
-      source_session_id: ids.sessionId,
-      source_last_completed_turn_id: ids.turnId,
+      source_session_id: finalIds.sessionId,
+      source_last_completed_turn_id: finalIds.turnId,
       observed_idle: true,
       observed_at: observedAt,
       queue_snapshot_sha256: queueSnapshotSha256,
