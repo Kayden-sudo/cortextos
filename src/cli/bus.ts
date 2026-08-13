@@ -2556,11 +2556,10 @@ busCommand
   .command('probe-provider-capacity')
   .description('Run a bounded authenticated provider probe and atomically publish a short-lived recovery sentinel')
   .option('--runtime <runtime>', 'Provider runtime (currently claude-code)', 'claude-code')
-  .option('--model <model>', 'Explicit Claude model for the authenticated probe', 'claude-sonnet-4-6')
-  .action(async (opts: { runtime: string; model: string }) => {
+  .action(async (opts: { runtime: string }) => {
     if (opts.runtime !== 'claude-code') throw new Error(`unsupported provider runtime: ${opts.runtime}`);
     const env = resolveEnv();
-    const result = await produceProviderCapacitySentinel(env.ctxRoot, opts.runtime, opts.model);
+    const result = await produceProviderCapacitySentinel(env.ctxRoot, opts.runtime);
     console.log(JSON.stringify(result, null, 2));
   });
 

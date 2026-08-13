@@ -18,15 +18,20 @@ export interface ProviderCapacitySentinel {
 type ProbeRunner = (command: string, args: string[], options: { timeout: number; maxBuffer: number },
   callback: (error: Error | null, stdout: string, stderr: string) => void) => void;
 
+export const CLAUDE_RECOVERY_PROBE_MODEL = 'claude-sonnet-4-6';
+
 /** Run a bounded authenticated provider request and publish availability only on exact success. */
 export async function produceProviderCapacitySentinel(
   ctxRoot: string,
   runtime: 'claude-code',
-  model = 'claude-sonnet-4-6',
+  model = CLAUDE_RECOVERY_PROBE_MODEL,
   runner: ProbeRunner = execFile as unknown as ProbeRunner,
   now = new Date(),
 ): Promise<{ path: string; sentinel: ProviderCapacitySentinel }> {
   if (runtime !== 'claude-code') throw new Error(`unsupported authenticated capacity probe runtime: ${runtime}`);
+  if (model !== CLAUDE_RECOVERY_PROBE_MODEL) {
+    throw new Error(`unsupported authenticated capacity probe model: ${model || '<empty>'}`);
+  }
   const expected = 'CLAUDE_RECOVERY_OK';
   const stdout = await new Promise<string>((resolve, reject) => {
     runner('claude', ['--model', model, '-p', `Reply with exactly ${expected} and nothing else.`, '--output-format', 'text'],
@@ -67,7 +72,8 @@ export function verifyProviderCapacitySentinel(ctxRoot: string, sentinel: Provid
   try {
     const { signature, ...unsigned } = sentinel;
     if (sentinel.runtime !== 'claude-code' || sentinel.status !== 'available' || sentinel.probe !== 'live_authenticated_request') return false;
-    if (!sentinel.generation || !sentinel.model || sentinel.output_sha256 !== createHash('sha256').update('CLAUDE_RECOVERY_OK').digest('hex')) return false;
+    if (!sentinel.generation || sentinel.model !== CLAUDE_RECOVERY_PROBE_MODEL
+      || sentinel.output_sha256 !== createHash('sha256').update('CLAUDE_RECOVERY_OK').digest('hex')) return false;
     const observed = Date.parse(sentinel.observed_at);
     const expires = Date.parse(sentinel.expires_at);
     const instant = now.getTime();

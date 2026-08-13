@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { createHmac } from 'crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -41,6 +42,35 @@ describe('authenticated provider capacity sentinel', () => {
   });
 
   it.each([
+    ['empty', ''],
+    ['mismatched', 'claude-opus-4-8'],
+  ])('rejects %s caller-selected models before invocation or publication', async (_label, model) => {
+    const root = mkdtempSync(join(tmpdir(), 'provider-capacity-')); roots.push(root);
+    mkdirSync(join(root, 'config'), { recursive: true }); writeFileSync(join(root, 'config/bus-signing-key'), 'probe-test-key');
+    let invoked = false;
+    const runner = (_command: string, _args: string[], _options: { timeout: number; maxBuffer: number }, callback: (error: Error | null, stdout: string, stderr: string) => void) => {
+      invoked = true; callback(null, 'CLAUDE_RECOVERY_OK\n', '');
+    };
+    await expect(produceProviderCapacitySentinel(root, 'claude-code', model, runner)).rejects.toThrow('unsupported authenticated capacity probe model');
+    expect(invoked).toBe(false);
+    expect(existsSync(join(root, 'state/provider-capacity/claude-code.json'))).toBe(false);
+  });
+
+  it('rejects a correctly signed receipt for the wrong model', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'provider-capacity-')); roots.push(root);
+    const key = 'probe-test-key';
+    mkdirSync(join(root, 'config'), { recursive: true }); writeFileSync(join(root, 'config/bus-signing-key'), key);
+    const now = new Date('2026-08-13T12:00:00.000Z');
+    const runner = (_command: string, _args: string[], _options: { timeout: number; maxBuffer: number }, callback: (error: Error | null, stdout: string, stderr: string) => void) => callback(null, 'CLAUDE_RECOVERY_OK\n', '');
+    const { sentinel } = await produceProviderCapacitySentinel(root, 'claude-code', undefined, runner, now);
+    const { signature: _signature, ...unsigned } = { ...sentinel, model: 'claude-opus-4-8' };
+    const wrongModel = { ...unsigned, signature: createHmac('sha256', key).update(JSON.stringify(unsigned)).digest('hex') };
+    expect(verifyProviderCapacitySentinel(root, wrongModel, now)).toBe(false);
+  });
+
+  it.each([
+    ['missing model', (value: any) => { delete value.model; }],
+    ['empty model', (value: any) => { value.model = ''; }],
     ['tampered model', (value: any) => { value.model = 'wrong'; }],
     ['tampered digest', (value: any) => { value.output_sha256 = '0'.repeat(64); }],
     ['forged signature', (value: any) => { value.signature = '0'.repeat(64); }],
